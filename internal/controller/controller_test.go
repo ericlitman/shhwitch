@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ericlitman/shhwitch/internal/config"
@@ -116,6 +117,9 @@ func TestRecoveryAcrossRestart(t *testing.T) {
 		p, stop := start(t, dir)
 		now := time.Now().UTC()
 		providers := []fields{provider("source", "antigravity", "gemini-pro", now.Add(-time.Minute), 10), provider("target", "antigravity", "gemini-pro", now, 50)}
+		if pass == 0 {
+			providers[0]["usageLimits"].(fields)["unavailable"] = fields{"reason": "probeFailed"}
+		}
 		cfg := serverConfig(providers, fields{})
 		p.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": cfg})
 		p.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
@@ -182,6 +186,34 @@ func TestRecoveryAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestPersistentProbeFailureCannotConfirmExhaustion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := session{
+			watcher:   &watcher{Controller: New(config.Config{}, nil)},
+			updated:   make(chan struct{}),
+			refreshes: map[string]bool{"source": true},
+		}
+		now := time.Now()
+		source := provider("source", "codex", "gpt", now.Add(-time.Minute), 100)
+		limits := source["usageLimits"].(fields)
+		limits["unavailable"] = fields{"reason": "probeFailed"}
+		cfg := serverConfig([]fields{source}, fields{})
+		if err := s.configItem(encoded(fields{"type": "snapshot", "config": cfg})); err != nil {
+			t.Fatal(err)
+		}
+		snap, _ := s.current()
+		limits["checkedAt"] = now
+		if err := s.configItem(encoded(fields{"type": "providerStatuses", "payload": cfg})); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if s.confirm(ctx, snap.Accounts["source"], "gpt", now, nil) {
+			t.Fatal("failed probe confirmed exhaustion")
+		}
+	})
+}
+
 func TestSteeringAndCorruptJournal(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
@@ -239,6 +271,7 @@ func TestIdleSteeringRespectsSnoozeAndRefreshesAgingLogin(t *testing.T) {
 	p, _ := start(t, filepath.Join(t.TempDir(), "state"))
 	now := time.Now()
 	accounts := []fields{provider("a", "codex", "gpt", now, 100), provider("b", "codex", "gpt", now, 50), provider("old", "codex", "gpt", now.Add(-6*time.Minute), 99)}
+	accounts[2]["usageLimits"].(fields)["unavailable"] = fields{"reason": "probeFailed"}
 	p.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": serverConfig(accounts, fields{})})
 	p.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
 	sel := fields{"instanceId": "a", "model": "gpt"}

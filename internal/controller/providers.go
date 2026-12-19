@@ -88,6 +88,10 @@ func (s *session) reconcileConfig(ctx context.Context) {
 	}
 }
 
+func canRefresh(a quota.Account) bool {
+	return a.Reason == "" || a.Reason == "probe_failed"
+}
+
 func (s *session) refresh(id string, fresh bool) {
 	s.mu.Lock()
 	if s.refreshDenied {

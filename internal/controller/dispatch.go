@@ -120,7 +120,7 @@ func (s *session) evaluate(ctx context.Context, id string, t thread) {
 	}
 	snap, _ := s.current()
 	source, ok := snap.Accounts[t.ProviderInstanceID]
-	if !ok || source.Reason != "" || e.State != "" && e.Driver != source.Driver {
+	if !ok || !canRefresh(source) || e.State != "" && e.Driver != source.Driver {
 		return
 	}
 	r, p, ok := s.checkThread(ctx, t)

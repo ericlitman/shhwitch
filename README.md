@@ -1,6 +1,6 @@
 # shhwitch
 
-shhwitch watches T3 Code servers and switches accounts when a model runs out of quota. It runs on macOS and Linux and reads usage directly from T3 Code.
+`shhwitch` automatically switches your T3 accounts for you, handling the exact same switch you'd normally make by hand whenever a subscription runs low. It reads your usage directly from T3 Code, so the moment a model hits its quota, it moves you over to another provider in the same model family. It runs on both macOS and Linux.
 
 ## Install
 

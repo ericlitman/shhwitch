@@ -30,12 +30,18 @@ type Host struct {
 	ExcludeInstances      []string          `json:"excludeInstances,omitempty"`
 	ExpectedEmails        map[string]string `json:"expectedEmails,omitempty"`
 	AllowMeteredInstances []string          `json:"allowMeteredInstances,omitempty"`
+	AllowInsecureHTTP     bool              `json:"allowInsecureHttp,omitempty"`
 	Token                 string            `json:"-"`
 }
 
-func ValidURL(raw string) bool {
+func ValidURL(raw string, allowInsecureHTTP bool) bool {
 	u, err := url.Parse(raw)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil && !strings.ContainsAny(raw, "?#") && !strings.HasSuffix(u.Host, ":") && (u.Port() == "" || validPort(u.Port()))
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http" && (allowInsecureHTTP || loopback(u.Hostname()))) && u.Hostname() != "" && u.User == nil && !strings.ContainsAny(raw, "?#") && !strings.HasSuffix(u.Host, ":") && (u.Port() == "" || validPort(u.Port()))
+}
+
+func loopback(host string) bool {
+	ip := net.ParseIP(host)
+	return host == "localhost" || ip != nil && ip.IsLoopback()
 }
 
 func validPort(s string) bool {
@@ -98,7 +104,7 @@ func Load(path string) (Config, error) {
 	for n := range c.Hosts {
 		h := &c.Hosts[n]
 		h.Name = strings.TrimSpace(h.Name)
-		if h.Name == "" || strings.ContainsAny(h.Name, "@/:\r\n") || seen[h.Name] || !ValidURL(h.BaseURL) || h.TokenFile == "" {
+		if h.Name == "" || strings.ContainsAny(h.Name, "@/:\r\n") || seen[h.Name] || !ValidURL(h.BaseURL, h.AllowInsecureHTTP) || h.TokenFile == "" {
 			return c, errors.New("invalid or duplicate host")
 		}
 		seen[h.Name] = true

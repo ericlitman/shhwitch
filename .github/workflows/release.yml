@@ -34,7 +34,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
         run: |
-          if [ -z "$GH_TOKEN" ]; then exit 0; fi
+          if [ -z "$GH_TOKEN" ]; then echo "HOMEBREW_TAP_GITHUB_TOKEN is required to publish Formula/shhwitch.rb" >&2; exit 1; fi
           version="${GITHUB_REF_NAME#v}"
           gh repo clone ericlitman/homebrew-tap "$RUNNER_TEMP/tap"
           mkdir -p "$RUNNER_TEMP/tap/Formula"

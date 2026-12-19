@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/ericlitman/shhwitch/internal/config"
 	"github.com/ericlitman/shhwitch/internal/journal"
+	"github.com/ericlitman/shhwitch/internal/quota"
 	"github.com/gorilla/websocket"
 )
 
@@ -310,5 +312,24 @@ func TestIdleSteeringRespectsSnoozeAndRefreshesAgingLogin(t *testing.T) {
 		if !acked[id] {
 			t.Fatal("unacknowledged stream", id)
 		}
+	}
+}
+
+func TestReplayKeepsSubscriptionSiblingOfMeteredTarget(t *testing.T) {
+	now := time.Now()
+	providers := []fields{provider("source", "codex", "gpt", now, 100), provider("paid", "codex", "gpt", now, 10), provider("sibling", "codex", "gpt", now, 10)}
+	providers[1]["auth"].(fields)["type"] = "apiKey"
+	for _, p := range providers[1:] {
+		p["auth"].(fields)["email"] = "shared@example.org"
+	}
+	var cfg quota.ServerConfig
+	if err := json.Unmarshal(encoded(serverConfig(providers, fields{})), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	snap := quota.Discover(config.Host{AllowMeteredInstances: []string{"paid"}}, cfg, now)
+	excluded := map[string]bool{snap.Accounts["source"].Key: true}
+	pinTarget(snap, excluded, journal.Intent{TargetInstanceID: "paid", TargetAccount: snap.Accounts["paid"].Key})
+	if got := quota.Plan(quota.Selection{InstanceID: "source", Model: "gpt"}, "", "recovery", excluded, snap); got.ID == "paid" {
+		t.Fatal("metered replay hid a recovered subscription sibling")
 	}
 }

@@ -45,7 +45,11 @@ func Manage(action, config string) error {
 	const unit = "shhwitch.service"
 	domain := "gui/" + strconv.Itoa(os.Getuid())
 	mac := runtime.GOOS == "darwin"
-	path := filepath.Join(home, ".config", "systemd", "user", unit)
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "systemd", "user", unit)
 	if mac {
 		path = filepath.Join(home, "Library", "LaunchAgents", label+".plist")
 	} else if runtime.GOOS != "linux" {
@@ -59,13 +63,11 @@ func Manage(action, config string) error {
 		return command("systemctl", "--user", "status", unit)
 	case "uninstall":
 		if mac {
-			if err = command("launchctl", "bootout", domain+"/"+label); err != nil {
-				return err
-			}
+			_ = command("launchctl", "bootout", domain+"/"+label)
 		} else if err = command("systemctl", "--user", "disable", "--now", unit); err != nil {
 			return err
 		}
-		if err = os.Remove(path); err != nil {
+		if err = os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		if mac {
@@ -109,7 +111,7 @@ WantedBy=default.target
 		if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			return err
 		}
-		if err = os.WriteFile(path, []byte(body.String()), 0600); err != nil {
+		if err = replace(path, body.String()); err != nil {
 			return err
 		}
 		if mac {
@@ -122,4 +124,19 @@ WantedBy=default.target
 	default:
 		return errors.New("expected service install, uninstall or status")
 	}
+}
+
+func replace(path, body string) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(body)
+	if err = errors.Join(err, f.Sync(), f.Close()); err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+	}
+	return err
 }

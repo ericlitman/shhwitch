@@ -103,6 +103,20 @@ func (s *session) reconcile(ctx context.Context, t thread, e journal.Episode) (j
 	return e, e.State == "active" && latest.ID == t.LatestRunID && e.Intents[latest.ID].State != "superseded"
 }
 
+func pinTarget(snap quota.Snapshot, excluded map[string]bool, prior journal.Intent) {
+	delete(excluded, prior.TargetAccount)
+	targetMetered := snap.Accounts[prior.TargetInstanceID].Metered
+	for instance, a := range snap.Accounts {
+		guardsBilling := targetMetered && !a.Metered
+		if instance != prior.TargetInstanceID && a.Key == prior.TargetAccount && !guardsBilling {
+			delete(snap.Accounts, instance)
+		}
+		if a.Key != prior.TargetAccount {
+			excluded[a.Key] = true
+		}
+	}
+}
+
 func (s *session) evaluate(ctx context.Context, id string, t thread) {
 	if !s.journal.Healthy() || s.threadsDenied() {
 		return
@@ -114,6 +128,14 @@ func (s *session) evaluate(ctx context.Context, id string, t thread) {
 		if !ok {
 			return
 		}
+	}
+	if now := s.serverNow(); !t.eligible(now) && t.SnoozedUntil != nil && t.eligible(*t.SnoozedUntil) {
+		if s.wait(ctx, t.SnoozedUntil.Sub(now)) {
+			s.mu.Lock()
+			s.schedule(id)
+			s.mu.Unlock()
+		}
+		return
 	}
 	if !t.eligible(s.serverNow()) {
 		return
@@ -139,45 +161,49 @@ func (s *session) evaluate(ctx context.Context, id string, t thread) {
 	if !ok || final.ModelSelection.Model != r.ModelSelection.Model || !bytes.Equal(final.ModelSelection.Options, r.ModelSelection.Options) {
 		return
 	}
-	snap, _ = s.current()
-	current := snap.Accounts[source.InstanceID]
-	reading := current.Read(slug, snap.Now)
-	if current.Key != source.Key || current.Metered != source.Metered || current.UsageLimits.CheckedAt.Before(*r.CompletedAt) || !reading.Exhausted || !matchingReset(reading, reset, snap.Now) || concreteModel(final, projection, current, t.WorktreePath) != slug || s.threadsDenied() {
-		return
-	}
 	if e.State == "" {
 		e = journal.Episode{EnvironmentID: s.environment, ThreadID: id, RootRunID: r.ID, Driver: source.Driver, Tried: map[string]bool{}, Intents: map[string]journal.Intent{}, State: "active"}
 	}
 	e.Tried[source.Key] = true
 	prior, replay := e.Intents[r.ID]
-	excluded := maps.Clone(e.Tried)
-	if replay {
-		if prior.State != "pending" && prior.State != "dispatched" || prior.SourceAccount != source.Key || prior.TargetAccount == source.Key {
-			return
-		}
-		delete(excluded, prior.TargetAccount)
-		for instance, a := range snap.Accounts {
-			if instance != prior.TargetInstanceID && a.Key == prior.TargetAccount {
-				delete(snap.Accounts, instance)
-			}
-			if a.Key != prior.TargetAccount {
-				excluded[a.Key] = true
-			}
-		}
+	if replay && (prior.State != "pending" && prior.State != "dispatched" || prior.SourceAccount != source.Key || prior.TargetAccount == source.Key) {
+		return
 	}
 	sel := r.ModelSelection
 	sel.Model, sel.RuntimeMode, sel.Cwd = slug, t.RuntimeMode, t.WorktreePath
-	choice := quota.Plan(sel, t.ProjectID, "recovery", excluded, snap)
-	if choice.ID == "" {
+	var choice quota.Choice
+	recorded := false
+	for {
+		snap, updates := s.current()
+		current := snap.Accounts[source.InstanceID]
+		reading := current.Read(slug, snap.Now)
+		if current.Key != source.Key || current.Metered != source.Metered || current.UsageLimits.CheckedAt.Before(*r.CompletedAt) || !reading.Exhausted || !matchingReset(reading, reset, snap.Now) || concreteModel(final, projection, current, t.WorktreePath) != slug || s.threadsDenied() {
+			return
+		}
+		excluded := maps.Clone(e.Tried)
+		if replay {
+			pinTarget(snap, excluded, prior)
+		}
+		choice = quota.Plan(sel, t.ProjectID, "recovery", excluded, snap)
+		if choice.ID != "" {
+			break
+		}
 		if !replay && choice.Exhausted {
 			e.State = "exhausted"
 			if s.journal.Save(ctx, e) {
 				s.record(s.Name, "exhausted")
 			}
-		} else {
-			s.record(s.Name, "no_eligible_target")
+			return
 		}
-		return
+		if !recorded {
+			s.record(s.Name, "no_eligible_target")
+			recorded = true
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-updates:
+		}
 	}
 	sel.InstanceID = choice.ID
 	raw, err := json.Marshal(sel)

@@ -26,7 +26,7 @@ shhwitch service install
 shhwitch status
 ```
 
-`init` prompts for the T3 URL and hides the token as you type. The default URL is `http://127.0.0.1:3773`. For remote servers use HTTPS. To script setup, use `shhwitch init --base-url https://t3.example.org --token-file /path/to/private/token` or pipe a single token on stdin. Setup verifies the connection and reports usage access and quota windows before saving. It leaves existing files intact.
+`init` prompts for the T3 URL and hides the token as you type. The default URL is `http://127.0.0.1:3773`. For remote servers use HTTPS. A plain `http://` URL to a server that is not on loopback, such as a Tailscale or LAN address, requires `--allow-insecure-http`, which saves `"allowInsecureHttp": true` for that host. To script setup, use `shhwitch init --base-url https://t3.example.org --token-file /path/to/private/token` or pipe a single token on stdin. Setup verifies the connection and reports usage access and quota windows before saving. It leaves existing files intact.
 
 Review the generated config before starting the service. By default, shhwitch manages eligible logins for every driver. Use `includeInstances` to restrict it to the accounts you choose.
 

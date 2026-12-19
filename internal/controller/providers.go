@@ -176,7 +176,7 @@ func (s *session) confirm(ctx context.Context, source quota.Account, model strin
 		r := a.Read(model, snap.Now)
 		checked := a.UsageLimits.CheckedAt
 		newer := checked.After(source.UsageLimits.CheckedAt) && !checked.Before(completed)
-		transition := r.Exhausted && !before.Exhausted && !checked.Before(completed) && !checked.Before(source.UsageLimits.CheckedAt)
+		transition := r.Exhausted && (!before.Exhausted || a.Driver == "muse") && !checked.Before(completed) && !checked.Before(source.UsageLimits.CheckedAt)
 		unrelated := !reflect.DeepEqual(a.UsageLimits.Windows, source.UsageLimits.Windows) && reflect.DeepEqual(before.Blocked, r.Blocked)
 		if r.Exhausted && matchingReset(r, reset, snap.Now) && (transition || newer && !unrelated) {
 			return true

@@ -1,6 +1,7 @@
 package quota
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -102,19 +103,20 @@ func TestIdentityAndBilling(t *testing.T) {
 			paid.UsageLimits.Windows = nil
 		}
 		for _, tc := range []struct {
-			allow bool
-			used  float64
-			age   time.Duration
-			want  string
+			allow                 bool
+			used                  float64
+			age                   time.Duration
+			source, purpose, want string
 		}{
-			{false, 100, 0, ""}, {true, 100, 0, "paid"}, {true, 100, MaxAge + 1, ""}, {true, 50, 0, "a"},
+			{false, 100, 0, "a", "default", ""}, {true, 100, 0, "a", "default", "paid"}, {true, 100, MaxAge + 1, "a", "default", ""}, {true, 50, 0, "a", "default", "a"},
+			{true, 50, 0, "paid", "idle", "a"},
 		} {
 			var host config.Host
 			if tc.allow {
 				host.AllowMeteredInstances = []string{"paid"}
 			}
 			snap := Discover(host, ServerConfig{Providers: []Provider{login("a", now.Add(-tc.age), tc.used), paid}}, now)
-			if got := Plan(Selection{InstanceID: "a", Model: "gpt"}, "", "default", nil, snap); got.ID != tc.want {
+			if got := Plan(Selection{InstanceID: tc.source, Model: "gpt"}, "", tc.purpose, nil, snap); got.ID != tc.want {
 				t.Errorf("%s %+v: got %s", auth, tc, got.ID)
 			}
 		}
@@ -136,6 +138,24 @@ func TestDrainOrder(t *testing.T) {
 		snap := Discover(config.Host{}, ServerConfig{Providers: []Provider{a, b}}, now)
 		if got := Plan(Selection{InstanceID: "b", Model: "gpt"}, "", "default", nil, snap); got.ID != tc.want {
 			t.Errorf("%+v: got %s", tc, got.ID)
+		}
+	}
+}
+
+func TestModelOptionCompatibility(t *testing.T) {
+	var m Model
+	if err := json.Unmarshal([]byte(`{"capabilities":{"optionDescriptors":[{"id":"effort","type":"select","options":[{"id":"high"}]}]}}`), &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		options string
+		want    bool
+	}{
+		{`{"effort":"high"}`, true},
+		{`{"effort":"high","fastMode":true}`, false},
+	} {
+		if got := m.compatible(json.RawMessage(tc.options)); got != tc.want {
+			t.Errorf("%s: got %t", tc.options, got)
 		}
 	}
 }

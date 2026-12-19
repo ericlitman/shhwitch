@@ -28,7 +28,8 @@ import (
 
 const usage = `Usage: shhwitch [--config PATH] COMMAND
 
-  init [--base-url URL] [--token-file PATH]   Verify a server and save credentials
+  init [--base-url URL] [--token-file PATH] [--allow-insecure-http]
+                                              Verify a server and save credentials
   run                                         Watch configured hosts
   status                                      Show health and recent decisions
   service install|uninstall|status             Manage the user service
@@ -40,6 +41,7 @@ func Run(ctx context.Context, args []string, version string) error {
 	fs.StringVar(&path, "config", path, "path to private JSON configuration")
 	base := fs.String("base-url", "", "T3 Code server URL")
 	tokenFile := fs.String("token-file", "", "private file containing a T3 token")
+	insecure := fs.Bool("allow-insecure-http", false, "allow plain HTTP to a non-loopback server")
 	fs.Usage = func() { fmt.Println(usage) }
 	var words []string
 	for len(args) > 0 {
@@ -90,7 +92,7 @@ func Run(ctx context.Context, args []string, version string) error {
 	}
 	switch words[0] {
 	case "init":
-		return setup(ctx, path, *base, *tokenFile)
+		return setup(ctx, path, *base, *tokenFile, *insecure)
 	case "run", "status":
 		cfg, err := config.Load(path)
 		if err != nil {
@@ -130,7 +132,7 @@ func run(ctx context.Context, cfg config.Config) error {
 	return err
 }
 
-func setup(ctx context.Context, path, base, tokenFile string) error {
+func setup(ctx context.Context, path, base, tokenFile string, insecure bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -153,7 +155,7 @@ func setup(ctx context.Context, path, base, tokenFile string) error {
 	if base == "" {
 		base = "http://127.0.0.1:3773"
 	}
-	if !config.ValidURL(base) {
+	if !config.ValidURL(base, insecure) {
 		return errors.New("invalid server URL")
 	}
 	var raw []byte
@@ -175,7 +177,7 @@ func setup(ctx context.Context, path, base, tokenFile string) error {
 	if err != nil {
 		return err
 	}
-	h := config.Host{Name: "default", BaseURL: strings.TrimRight(base, "/"), TokenFile: "default.token", Token: token}
+	h := config.Host{Name: "default", BaseURL: strings.TrimRight(base, "/"), TokenFile: "default.token", AllowInsecureHTTP: insecure, Token: token}
 	var cfg quota.ServerConfig
 	if err := t3.Verify(ctx, h, &cfg); err != nil {
 		return fmt.Errorf("T3 verification failed: %w", err)

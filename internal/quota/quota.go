@@ -184,7 +184,7 @@ func Plan(sel Selection, project, purpose string, excluded map[string]bool, s Sn
 		return Choice{}
 	}
 	model := source.Resolve(sel.Model, sel.Cwd)
-	if model == "" || purpose == "idle" && !source.Read(model, s.Now).Exhausted {
+	if model == "" || purpose == "idle" && !source.Metered && !source.Read(model, s.Now).Exhausted {
 		return Choice{}
 	}
 	var best Choice
@@ -217,7 +217,7 @@ func Plan(sel Selection, project, purpose string, excluded map[string]bool, s Sn
 			best = c
 		}
 	}
-	if best.metered && (!confirmed || !subscriptions) {
+	if best.metered && (!confirmed || !subscriptions || purpose == "idle" && source.Metered) {
 		return Choice{}
 	}
 	best.Exhausted = best.ID == "" && exhausted

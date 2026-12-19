@@ -42,17 +42,22 @@ func (m Model) compatible(raw json.RawMessage) bool {
 			}{id, v})
 		}
 	}
-	for _, d := range m.Capabilities.OptionDescriptors {
-		for _, o := range opts {
+	for _, o := range opts {
+		known := false
+		for _, d := range m.Capabilities.OptionDescriptors {
 			if o.ID != d.ID {
 				continue
 			}
+			known = true
 			if d.Type == "select" && !slices.ContainsFunc(d.Options, func(c struct{ ID string }) bool { return c.ID == o.Value }) {
 				return false
 			}
 			if _, ok := o.Value.(bool); d.Type == "boolean" && !ok {
 				return false
 			}
+		}
+		if !known {
+			return false
 		}
 	}
 	return true

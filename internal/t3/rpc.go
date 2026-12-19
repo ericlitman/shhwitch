@@ -50,6 +50,11 @@ func AcquireTicket(ctx context.Context, h config.Host) (string, error) {
 	return result.Ticket, nil
 }
 
+const (
+	heartbeat    = 20 * time.Second
+	readDeadline = 3 * heartbeat
+)
+
 type Client struct {
 	ws *websocket.Conn
 
@@ -67,7 +72,12 @@ func Connect(ctx context.Context, h config.Host) (*Client, error) {
 	dialer := net.Dialer{KeepAlive: 30 * time.Second}
 	stop := func() bool { return false }
 	defer func() { stop() }()
-	d := websocket.Dialer{NetDialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+	base, err := url.Parse(h.BaseURL)
+	if err != nil {
+		return nil, errRPC
+	}
+	base.Scheme = "ws" + strings.TrimPrefix(base.Scheme, "http")
+	d := websocket.Dialer{HandshakeTimeout: 15 * time.Second, NetDialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
 		conn, errConn := dialer.DialContext(dialCtx, network, addr)
 		if errConn == nil {
 			stop = context.AfterFunc(ctx, func() {
@@ -78,7 +88,7 @@ func Connect(ctx context.Context, h config.Host) (*Client, error) {
 		}
 		return conn, errConn
 	}}
-	address := "ws" + strings.TrimPrefix(h.BaseURL, "http") + "/ws?orchestrationProtocol=2&wsTicket=" + url.QueryEscape(ticket)
+	address := base.String() + "/ws?orchestrationProtocol=2&wsTicket=" + url.QueryEscape(ticket)
 	ws, resp, errDial := d.DialContext(ctx, address, nil)
 	if errDial != nil {
 		if resp != nil {
@@ -210,6 +220,9 @@ type frame struct {
 
 func (c *Client) Read(ctx context.Context, onFrame func(), onItem, onConfig func(json.RawMessage) error, onTask func(json.RawMessage), onTaskExit func(bool)) error {
 	for {
+		if c.ws.SetReadDeadline(time.Now().Add(readDeadline)) != nil {
+			return errRPC
+		}
 		_, data, err := c.ws.ReadMessage()
 		if err != nil {
 			return errRPC

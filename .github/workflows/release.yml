@@ -1,0 +1,46 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+  release:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+      - name: Install GoReleaser
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://github.com/goreleaser/goreleaser/releases/download/v2.20.6/goreleaser_Linux_x86_64.tar.gz -o goreleaser.tar.gz
+          echo '73322553fcadde34cb79b8f889d97f08065d9eb33d54aa99a14500fd3c3def02  goreleaser.tar.gz' | sha256sum -c -
+          tar xzf goreleaser.tar.gz goreleaser
+      - name: Publish binaries
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: '"$RUNNER_TEMP/goreleaser" release --clean'
+      - name: Update Homebrew formula
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "HOMEBREW_TAP_GITHUB_TOKEN is required to publish Formula/shhwitch.rb" >&2; exit 1; fi
+          version="${GITHUB_REF_NAME#v}"
+          gh repo clone ericlitman/homebrew-tap "$RUNNER_TEMP/tap"
+          mkdir -p "$RUNNER_TEMP/tap/Formula"
+          python3 .github/formula.py "$version" > "$RUNNER_TEMP/tap/Formula/shhwitch.rb"
+          cd "$RUNNER_TEMP/tap"
+          git add Formula/shhwitch.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "shhwitch $version"
+          git -c credential.helper='!gh auth git-credential' push origin HEAD

@@ -1,0 +1,335 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/ericlitman/shhwitch/internal/config"
+	"github.com/ericlitman/shhwitch/internal/journal"
+	"github.com/ericlitman/shhwitch/internal/quota"
+	"github.com/gorilla/websocket"
+)
+
+type fields = map[string]any
+type peer struct {
+	*testing.T
+	*websocket.Conn
+	streams map[string]string
+}
+
+func start(t *testing.T, dir string) (peer, func()) {
+	t.Helper()
+	conns := make(chan *websocket.Conn, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/auth/websocket-ticket" && r.Method == "POST" && r.Header.Get("Authorization") == "Bearer test" {
+			_, _ = w.Write([]byte(`{"ticket":"a+b"}`))
+			return
+		}
+		if r.URL.Path != "/ws" || r.URL.Query().Get("orchestrationProtocol") != "2" || r.URL.Query().Get("wsTicket") != "a+b" {
+			http.Error(w, "bad handshake", 400)
+			return
+		}
+		ws, err := new(websocket.Upgrader).Upgrade(w, r, nil)
+		if err == nil {
+			conns <- ws
+		}
+	}))
+	j, err := journal.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{Hosts: []config.Host{{Name: "test", BaseURL: srv.URL, Token: "test"}}}
+	ctl := New(cfg, j)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { ctl.Run(ctx); close(done) }()
+	stop := sync.OnceFunc(func() { cancel(); <-done; srv.Close(); _ = j.Close() })
+	t.Cleanup(stop)
+	p := peer{T: t, streams: map[string]string{}}
+	select {
+	case p.Conn = <-conns:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no connection")
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	if err := p.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		req := p.read()
+		p.streams[req["tag"].(string)] = req["id"].(string)
+	}
+	if p.streams["subscribeServerConfig"] == "" || p.streams["orchestration.subscribeShell"] == "" || p.streams["scheduledTasks.subscribe"] == "" {
+		t.Fatal(p.streams)
+	}
+	return p, stop
+}
+
+func (p peer) read() fields {
+	p.Helper()
+	var msg fields
+	if err := p.ReadJSON(&msg); err != nil {
+		p.Fatal(err)
+	}
+	return msg
+}
+
+func (p peer) send(v fields) {
+	p.Helper()
+	if err := p.WriteJSON(v); err != nil {
+		p.Fatal(err)
+	}
+}
+
+func (p peer) chunk(stream string, items ...fields) {
+	p.Helper()
+	p.send(fields{"_tag": "Chunk", "requestId": p.streams[stream], "values": items})
+}
+
+func (p peer) reply(req fields, value any) {
+	p.Helper()
+	p.send(fields{"_tag": "Exit", "requestId": req["id"], "exit": fields{"_tag": "Success", "value": value}})
+}
+
+func provider(id, driver, model string, checked time.Time, used int) fields {
+	return fields{"instanceId": id, "driver": driver, "enabled": true, "installed": true, "status": "ready",
+		"auth":        fields{"status": "authenticated", "email": id + "@example.org"},
+		"models":      []fields{{"slug": model, "isDefault": true}},
+		"usageLimits": fields{"checkedAt": checked, "zeroSpendCap": true, "windows": []fields{{"id": "gemini-weekly", "kind": "weekly", "usedPercent": used}}},
+	}
+}
+
+func serverConfig(providers []fields, settings fields) fields {
+	return fields{"environment": fields{"environmentId": "env"}, "serverTime": time.Now(), "providers": providers, "settings": settings}
+}
+
+func TestRecoveryAcrossRestart(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	var frozen string
+	for pass := range 2 {
+		p, stop := start(t, dir)
+		now := time.Now().UTC()
+		providers := []fields{provider("source", "antigravity", "gemini-pro", now.Add(-time.Minute), 10), provider("target", "antigravity", "gemini-pro", now, 50)}
+		if pass == 0 {
+			providers[0]["usageLimits"].(fields)["unavailable"] = fields{"reason": "probeFailed"}
+		}
+		cfg := serverConfig(providers, fields{})
+		p.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": cfg})
+		p.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
+		reset := now.Add(time.Hour)
+		failed := fields{"id": "thread", "providerInstanceId": "source", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "run", "snoozedUntil": reset,
+			"limitRecovery":          fields{"snooze": true, "runId": "run", "resetAt": reset},
+			"pendingBackgroundTasks": []fields{{"taskId": "pull-request-watch:123", "kind": "monitor"}}}
+		shell := "orchestration.subscribeShell"
+		if pass == 0 {
+			p.chunk(shell, fields{"kind": "snapshot", "snapshot": fields{"threads": []fields{{"id": "thread", "status": "running"}}}},
+				fields{"kind": "snapshot", "resolvedRepositoryIdentityRoots": []string{"repo"}, "snapshot": fields{"threads": []fields{}}},
+				fields{"kind": "thread.patched", "location": "active", "threadId": "thread", "patch": failed, "sequence": 1})
+		} else {
+			p.chunk(shell, fields{"kind": "snapshot", "snapshot": fields{"threads": []fields{failed}}})
+		}
+		projection := fields{"thread": failed, "runs": []fields{{"id": "run", "status": "failed", "providerInstanceId": "source", "rootNodeId": "node", "completedAt": now.Add(-time.Second), "modelSelection": fields{"instanceId": "source", "model": "default", "options": fields{"effort": "high"}}}},
+			"runtimeRequests": []fields{}, "turnItems": []fields{{"type": "error", "status": "failed", "nodeId": "node", "runId": "run", "failure": fields{"class": "usage_limit"}}}}
+		refreshed := false
+		for {
+			req := p.read()
+			if req["_tag"] == "Ack" {
+				continue
+			}
+			switch req["tag"] {
+			case "orchestration.getThreadProjection":
+				p.reply(req, projection)
+			case "orchestration.getThreadFamily":
+				p.reply(req, fields{"threads": []fields{failed}})
+			case "server.refreshProviders":
+				payload := req["payload"].(fields)
+				if refreshed || payload["instanceId"] != "source" || payload["fresh"] != true || payload["limitsOnly"] != true {
+					t.Fatal(payload)
+				}
+				refreshed = true
+				if pass == 0 {
+					p.reply(req, fields{"providers": []fields{}})
+				}
+				providers[0] = provider("source", "antigravity", "gemini-pro", now, 100)
+				p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
+				if pass == 1 {
+					p.reply(req, fields{"providers": []fields{}})
+				}
+			case "server.getConfig":
+				p.reply(req, cfg)
+			case "orchestration.dispatchCommand":
+				cmd := req["payload"].(fields)
+				model := cmd["modelSelection"].(fields)
+				hash := journal.Key("env", "thread", "run")
+				if !refreshed || cmd["commandId"] != "shhwitch-cmd:"+hash || cmd["messageId"] != "shhwitch-msg:"+hash || cmd["manualContinuationOfRunId"] != "run" || model["instanceId"] != "target" || model["model"] != "gemini-pro" || model["options"].(fields)["effort"] != "high" {
+					t.Fatal(cmd)
+				}
+				if pass == 0 {
+					frozen = string(encoded(cmd))
+				} else if string(encoded(cmd)) != frozen {
+					t.Fatal("retry changed dispatch")
+				}
+				stop()
+				goto stopped
+			default:
+				t.Fatal(req)
+			}
+		}
+	stopped:
+	}
+}
+
+func TestPersistentProbeFailureCannotConfirmExhaustion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := session{
+			watcher:   &watcher{Controller: New(config.Config{}, nil)},
+			updated:   make(chan struct{}),
+			refreshes: map[string]bool{"source": true},
+		}
+		now := time.Now()
+		source := provider("source", "codex", "gpt", now.Add(-time.Minute), 100)
+		limits := source["usageLimits"].(fields)
+		limits["unavailable"] = fields{"reason": "probeFailed"}
+		cfg := serverConfig([]fields{source}, fields{})
+		if err := s.configItem(encoded(fields{"type": "snapshot", "config": cfg})); err != nil {
+			t.Fatal(err)
+		}
+		snap, _ := s.current()
+		limits["checkedAt"] = now
+		if err := s.configItem(encoded(fields{"type": "providerStatuses", "payload": cfg})); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if s.confirm(ctx, snap.Accounts["source"], "gpt", now, nil) {
+			t.Fatal("failed probe confirmed exhaustion")
+		}
+	})
+}
+
+func TestSteeringAndCorruptJournal(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "journal.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := start(t, dir)
+	now := time.Now()
+	providers := []fields{provider("a", "codex", "gpt", now, 100), provider("b", "codex", "gpt", now, 80), provider("c", "codex", "gpt", now, 80), provider("d", "codex", "gpt", now, 10), provider("paid", "codex", "gpt", now, 99), provider("x", "claudeAgent", "opus", now, 100), provider("y", "claudeAgent", "opus", now, 30)}
+	providers[1]["auth"].(fields)["workspaceId"] = "w"
+	providers[2]["auth"].(fields)["email"] = "b@example.org"
+	providers[4]["auth"].(fields)["type"] = "apiKey"
+	sel := fields{"instanceId": "a", "model": "gpt"}
+	settings := fields{"defaultModelSelection": sel, "fallbackModelSelection": sel, "favorites": []fields{{"provider": "x", "model": "opus"}, {"provider": "y", "model": "opus"}}}
+	p.send(fields{"_tag": "Ping"})
+	if p.read()["_tag"] != "Pong" {
+		t.Fatal("missing pong")
+	}
+	p.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": serverConfig(providers, settings)})
+	p.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{{"id": "task", "enabled": true, "schedule": fields{"type": "webhook", "signature": fields{"header": "foo", "secret": "omit"}}, "modelSelection": sel}}})
+	p.chunk("orchestration.subscribeShell", fields{"kind": "snapshot", "snapshot": fields{"threads": []fields{{"id": "idle", "status": "completed", "providerInstanceId": "a", "modelSelection": sel}}}})
+	updated := false
+	for {
+		req := p.read()
+		if req["_tag"] == "Ack" {
+			continue
+		}
+		switch req["tag"] {
+		case "server.getSettings":
+			p.reply(req, settings)
+		case "server.updateSettings":
+			patch := req["payload"].(fields)["patch"].(fields)
+			favorites := patch["favorites"].([]any)
+			if patch["defaultModelSelection"].(fields)["instanceId"] != "b" || patch["fallbackModelSelection"].(fields)["instanceId"] != "d" || len(favorites) != 1 || favorites[0].(fields)["provider"] != "y" {
+				t.Fatal(patch)
+			}
+			updated = true
+			p.send(fields{"_tag": "Exit", "requestId": req["id"], "exit": fields{"_tag": "Failure", "cause": []fields{{"error": fields{"_tag": "EnvironmentAuthorizationError"}}}}})
+		case "scheduledTasks.upsert":
+			payload := req["payload"].(fields)
+			if !updated || payload["requireExisting"] != true || payload["modelSelection"].(fields)["instanceId"] != "b" || strings.Contains(string(encoded(payload)), "omit") {
+				t.Fatal(payload)
+			}
+			p.reply(req, fields{})
+			return
+		default:
+			t.Fatal(req)
+		}
+	}
+}
+
+func TestIdleSteeringRespectsSnoozeAndRefreshesAgingLogin(t *testing.T) {
+	p, _ := start(t, filepath.Join(t.TempDir(), "state"))
+	now := time.Now()
+	accounts := []fields{provider("a", "codex", "gpt", now, 100), provider("b", "codex", "gpt", now, 50), provider("old", "codex", "gpt", now.Add(-6*time.Minute), 99)}
+	accounts[2]["usageLimits"].(fields)["unavailable"] = fields{"reason": "probeFailed"}
+	p.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": serverConfig(accounts, fields{})})
+	p.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
+	sel := fields{"instanceId": "a", "model": "gpt"}
+	threads := []fields{
+		{"id": "admin", "status": "completed", "providerInstanceId": "a", "modelSelection": sel, "snoozedUntil": now.Add(time.Hour)},
+		{"id": "idle", "status": "completed", "providerInstanceId": "a", "modelSelection": sel},
+		{"id": "history", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "historical", "providerInstanceId": "a", "modelSelection": sel},
+	}
+	p.chunk("orchestration.subscribeShell", fields{"kind": "snapshot", "snapshot": fields{"threads": threads}})
+	steered, refresh := false, false
+	acked := map[string]bool{}
+	for !steered || !refresh || len(acked) < 3 {
+		req := p.read()
+		if req["_tag"] == "Ack" {
+			acked[req["requestId"].(string)] = true
+			continue
+		}
+		payload := req["payload"].(fields)
+		switch req["tag"] {
+		case "server.refreshProviders":
+			if payload["fresh"] != false || payload["instanceId"] != "old" || payload["limitsOnly"] != true {
+				t.Fatal(payload)
+			}
+			refresh = true
+		case "orchestration.dispatchCommand":
+			if payload["type"] != "thread.model-selection.set" || payload["threadId"] != "idle" || !strings.HasPrefix(payload["commandId"].(string), "shhwitch-steer:test:idle:") || payload["modelSelection"].(fields)["instanceId"] != "b" {
+				t.Fatal(payload)
+			}
+			steered = true
+		default:
+			t.Fatal(req)
+		}
+		p.reply(req, fields{})
+	}
+	for _, id := range p.streams {
+		if !acked[id] {
+			t.Fatal("unacknowledged stream", id)
+		}
+	}
+}
+
+func TestReplayKeepsSubscriptionSiblingOfMeteredTarget(t *testing.T) {
+	now := time.Now()
+	providers := []fields{provider("source", "codex", "gpt", now, 100), provider("paid", "codex", "gpt", now, 10), provider("sibling", "codex", "gpt", now, 10)}
+	providers[1]["auth"].(fields)["type"] = "apiKey"
+	for _, p := range providers[1:] {
+		p["auth"].(fields)["email"] = "shared@example.org"
+	}
+	var cfg quota.ServerConfig
+	if err := json.Unmarshal(encoded(serverConfig(providers, fields{})), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	snap := quota.Discover(config.Host{AllowMeteredInstances: []string{"paid"}}, cfg, now)
+	excluded := map[string]bool{snap.Accounts["source"].Key: true}
+	pinTarget(snap, excluded, journal.Intent{TargetInstanceID: "paid", TargetAccount: snap.Accounts["paid"].Key})
+	if got := quota.Plan(quota.Selection{InstanceID: "source", Model: "gpt"}, "", "recovery", excluded, snap); got.ID == "paid" {
+		t.Fatal("metered replay hid a recovered subscription sibling")
+	}
+}

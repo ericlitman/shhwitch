@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 type Config struct {
@@ -25,11 +26,11 @@ type Host struct {
 	Name                  string            `json:"name"`
 	BaseURL               string            `json:"baseUrl"`
 	TokenFile             string            `json:"tokenFile"`
-	Drivers               []string          `json:"drivers,omitempty"`
-	IncludeInstances      []string          `json:"includeInstances,omitempty"`
-	ExcludeInstances      []string          `json:"excludeInstances,omitempty"`
+	Drivers               []string          `json:"drivers,omitzero"`
+	IncludeInstances      []string          `json:"includeInstances,omitzero"`
+	ExcludeInstances      []string          `json:"excludeInstances,omitzero"`
 	ExpectedEmails        map[string]string `json:"expectedEmails,omitempty"`
-	AllowMeteredInstances []string          `json:"allowMeteredInstances,omitempty"`
+	AllowMeteredInstances []string          `json:"allowMeteredInstances,omitzero"`
 	AllowInsecureHTTP     bool              `json:"allowInsecureHttp,omitempty"`
 	Token                 string            `json:"-"`
 }
@@ -37,6 +38,18 @@ type Host struct {
 func ValidURL(raw string, allowInsecureHTTP bool) bool {
 	u, err := url.Parse(raw)
 	return err == nil && (u.Scheme == "https" || u.Scheme == "http" && (allowInsecureHTTP || loopback(u.Hostname()))) && u.Hostname() != "" && u.User == nil && !strings.ContainsAny(raw, "?#") && !strings.HasSuffix(u.Host, ":") && (u.Port() == "" || validPort(u.Port()))
+}
+
+func ValidNewHostName(name string) bool {
+	if name == "" || strings.HasPrefix(name, ".") || strings.ContainsAny(name, `/\@:`+"\r\n") {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func loopback(host string) bool {
@@ -58,13 +71,21 @@ func ParseToken(raw []byte) (string, error) {
 }
 
 func Read(path string) ([]byte, error) {
-	if !PrivateDir(filepath.Dir(path)) {
-		return nil, errors.New("expected private directory with mode 0700")
+	dir := filepath.Dir(path)
+	if !PrivateDir(dir) {
+		return nil, fmt.Errorf("%s: expected private directory with mode 0700", dir)
 	}
 	return ReadPrivate(path)
 }
 
-func Load(path string) (Config, error) {
+func EffectiveHealthAddr(c Config) string {
+	if c.HealthAddr != "" {
+		return c.HealthAddr
+	}
+	return "127.0.0.1:8322"
+}
+
+func LoadFile(path string) (Config, error) {
 	var c Config
 	data, err := Read(path)
 	if err != nil {
@@ -75,13 +96,34 @@ func Load(path string) (Config, error) {
 	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF || c.Version != 1 || len(c.Hosts) == 0 {
 		return c, errors.New("expected version 1 configuration with hosts")
 	}
-	if c.HealthAddr == "" {
-		c.HealthAddr = "127.0.0.1:8322"
+	if c.HealthAddr != "" {
+		host, port, err := net.SplitHostPort(c.HealthAddr)
+		if err != nil || !net.ParseIP(host).IsLoopback() || !validPort(port) {
+			return c, errors.New("healthAddr must use a loopback IP and valid port")
+		}
 	}
-	host, port, err := net.SplitHostPort(c.HealthAddr)
-	if err != nil || !net.ParseIP(host).IsLoopback() || !validPort(port) {
-		return c, errors.New("healthAddr must use a loopback IP and valid port")
+	seen := map[string]bool{}
+	for _, h := range c.Hosts {
+		name := strings.TrimSpace(h.Name)
+		if name == "" || strings.ContainsAny(name, "@/:\r\n") || seen[name] || !ValidURL(h.BaseURL, h.AllowInsecureHTTP) || h.TokenFile == "" {
+			return c, errors.New("invalid or duplicate host")
+		}
+		seen[name] = true
+		for id, email := range h.ExpectedEmails {
+			if strings.TrimSpace(id) == "" || strings.TrimSpace(email) == "" {
+				return c, errors.New("invalid expectedEmails entry")
+			}
+		}
 	}
+	return c, nil
+}
+
+func Load(path string) (Config, error) {
+	c, err := LoadFile(path)
+	if err != nil {
+		return c, err
+	}
+	c.HealthAddr = EffectiveHealthAddr(c)
 	resolve := func(p string) string {
 		if filepath.IsAbs(p) {
 			return p
@@ -100,20 +142,10 @@ func Load(path string) (Config, error) {
 		c.StateDir = filepath.Join(base, "shhwitch")
 	}
 	c.StateDir = resolve(c.StateDir)
-	seen := map[string]bool{}
 	for n := range c.Hosts {
 		h := &c.Hosts[n]
 		h.Name = strings.TrimSpace(h.Name)
-		if h.Name == "" || strings.ContainsAny(h.Name, "@/:\r\n") || seen[h.Name] || !ValidURL(h.BaseURL, h.AllowInsecureHTTP) || h.TokenFile == "" {
-			return c, errors.New("invalid or duplicate host")
-		}
-		seen[h.Name] = true
 		h.BaseURL = strings.TrimRight(h.BaseURL, "/")
-		for id, email := range h.ExpectedEmails {
-			if strings.TrimSpace(id) == "" || strings.TrimSpace(email) == "" {
-				return c, errors.New("invalid expectedEmails entry")
-			}
-		}
 		raw, err := Read(resolve(h.TokenFile))
 		if err != nil {
 			return c, fmt.Errorf("read token for %s: %w", h.Name, err)

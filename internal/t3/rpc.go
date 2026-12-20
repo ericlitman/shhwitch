@@ -4,8 +4,10 @@ package t3
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/ericlitman/shhwitch/internal/config"
@@ -27,6 +30,33 @@ var (
 	errRPC             = errors.New("RPC failed")
 )
 
+func transportReason(err error) string {
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	var ne net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+		return "timeout"
+	}
+	if errors.Is(err, http.ErrUseLastResponse) {
+		return "unexpected redirect"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "DNS lookup failed"
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return "connection refused"
+	}
+	var ua x509.UnknownAuthorityError
+	var ci x509.CertificateInvalidError
+	var hn x509.HostnameError
+	if errors.As(err, &ua) || errors.As(err, &ci) || errors.As(err, &hn) {
+		return "TLS certificate error"
+	}
+	return "transport error"
+}
+
 func AcquireTicket(ctx context.Context, h config.Host) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.BaseURL+"/api/auth/websocket-ticket", nil)
 	if err != nil {
@@ -36,7 +66,7 @@ func AcquireTicket(ctx context.Context, h config.Host) (string, error) {
 	client := http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, errDo := client.Do(req)
 	if errDo != nil {
-		return "", errRPC
+		return "", fmt.Errorf("%w: websocket ticket: %s", errRPC, transportReason(errDo))
 	}
 	var result struct{ Ticket string }
 	errRead := json.NewDecoder(resp.Body).Decode(&result)
@@ -44,8 +74,11 @@ func AcquireTicket(ctx context.Context, h config.Host) (string, error) {
 	if resp.StatusCode == 401 || resp.StatusCode == 403 {
 		return "", ErrAuthBlocked
 	}
-	if resp.StatusCode != 200 || errRead != nil || result.Ticket == "" {
-		return "", errRPC
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("%w: websocket ticket HTTP %d", errRPC, resp.StatusCode)
+	}
+	if errRead != nil || result.Ticket == "" {
+		return "", fmt.Errorf("%w: invalid websocket ticket response", errRPC)
 	}
 	return result.Ticket, nil
 }
@@ -101,8 +134,9 @@ func Connect(ctx context.Context, h config.Host) (*Client, error) {
 			case 401, 403:
 				return nil, ErrAuthBlocked
 			}
+			return nil, fmt.Errorf("%w: websocket handshake HTTP %d", errRPC, resp.StatusCode)
 		}
-		return nil, errRPC
+		return nil, fmt.Errorf("%w: websocket dial: %s", errRPC, transportReason(errDial))
 	}
 	return &Client{ws: ws}, nil
 }

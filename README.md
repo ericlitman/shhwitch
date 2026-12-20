@@ -50,21 +50,22 @@ You can also download archives manually for macOS or Linux from [GitHub Releases
 
 - **Single machine:** Run `shhwitch` on the same machine as T3 Code.
 - **Multiple T3 Code hosts:** Run **one** `shhwitch` daemon on an always-online server that can reach every T3 Code host over HTTPS, Tailscale, or your LAN. Do not install a second daemon on a laptop that sleeps or switches networks; running more than one controller against the same T3 server causes conflicting switches and recovery actions.
+- **Monitoring laptops:** Monitoring a laptop from that central daemon is supported. When a configured host sleeps or disconnects, `/health` returns HTTP 503 after disconnect or after more than 40 seconds without frames (and `shhwitch status` exits non-zero), while other configured hosts continue operating normally.
 
 ### For AI agents
 
 Before installing or configuring `shhwitch`, confirm three things with the user:
 
 1. Which always-online host should run the single `shhwitch` daemon.
-2. Which T3 Code servers to monitor and their URLs.
+2. Which T3 Code servers to monitor and their URLs (monitoring laptops is supported; when a laptop sleeps or disconnects, `/health` returns HTTP 503 after disconnect or more than 40 seconds without frames and `shhwitch status` exits non-zero while other hosts continue operating normally).
 3. Which drivers and provider instances to include or exclude. Remind the user that T3 must have usage access enabled for providers that require it, and that metered or API-key instances stay excluded unless explicitly opted in with `--allow-metered` (`allowMeteredInstances`).
 
 ## Quickstart
 
-Issue a T3 session token on each T3 Code server that `shhwitch` will monitor:
+Issue a T3 session token on each T3 Code server that `shhwitch` will monitor (`t3 auth session issue` defaults to 30 days, so pass `--ttl 365d` for a long-lived daemon token):
 
 ```sh
-t3 auth session issue --scope orchestration:read --scope orchestration:operate --scope settings:write --token-only
+t3 auth session issue --ttl 365d --scope orchestration:read --scope orchestration:operate --scope settings:write --token-only
 ```
 
 Enable usage access in T3 for providers that require it, then test and save the first host:
@@ -79,9 +80,9 @@ shhwitch service install
 shhwitch status
 ```
 
-`init` prompts for the T3 URL when run interactively without `--base-url` and `--token-file`, and hides the token as you type. The default URL is `http://127.0.0.1:3773`. For remote servers use HTTPS. A plain `http://` URL to a non-loopback server, such as a Tailscale or LAN address, requires `--allow-insecure-http`, which saves `"allowInsecureHttp": true` for that host. To script setup, pass `--token-file /path/to/private/token` or pipe a single token on stdin.
+`init` prompts for the T3 URL when run interactively without `--base-url` and `--token-file`, and hides the token as you type. The default URL is `http://127.0.0.1:3773`. For remote servers use HTTPS. A plain `http://` URL to a non-loopback server, such as a Tailscale or LAN address, requires `--allow-insecure-http`, which saves `"allowInsecureHttp": true` for that host. Both `init` and `host add` copy the supplied token into a new private `0600` file inside the config directory and leave any `--token-file` untouched on disk. To script setup without keeping duplicate token files, pipe `t3 auth session issue ... --token-only` on stdin instead of passing `--token-file /path/to/private/token`.
 
-Use `--dry-run` to verify connectivity and inspect discovered accounts and health without creating or modifying files. Filter flags (`--drivers`, `--include`, `--exclude`, `--allow-metered`) accept comma-separated values or repeated flags. Pin account emails with repeatable `--expected-email instanceId=email`. `init` refuses to overwrite an existing config; use `shhwitch host add` for additional servers.
+Use `--dry-run` to verify connectivity and inspect discovered accounts (including reported emails) and health without creating or modifying files. `--dry-run` exits non-zero if the host is degraded, so an unfiltered discovery run may exit 1 before you rerun with `--drivers`, `--include`, or `--exclude`. Filter flags (`--drivers`, `--include`, `--exclude`, `--allow-metered`) accept comma-separated values or repeated flags. Pin account emails with repeatable `--expected-email instanceId=email`. `init` refuses to overwrite an existing config; use `shhwitch host add` for additional servers.
 
 Inspect or manage the running service:
 

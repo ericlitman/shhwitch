@@ -178,7 +178,7 @@ func runInit(ctx context.Context, cfgPath string, args []string) error {
 	if err := config.EnsurePrivateDir(dir); err != nil {
 		return err
 	}
-	lock, err := config.LockConfig(path)
+	lock, err := config.LockDir(dir)
 	if err != nil {
 		return err
 	}
@@ -198,8 +198,8 @@ func runInit(ctx context.Context, cfgPath string, args []string) error {
 		_ = os.Remove(filepath.Join(dir, tokenName))
 		return err
 	}
-	if err := config.CreatePrivate(path, append(data, '\n')); err != nil {
-		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+	if published, err := config.WriteAtomic(path, append(data, '\n')); err != nil {
+		if !published {
 			_ = os.Remove(filepath.Join(dir, tokenName))
 		}
 		return err
@@ -284,19 +284,17 @@ func runHostAdd(ctx context.Context, cfgPath string, args []string) error {
 	if err := config.EnsurePrivateDir(dir); err != nil {
 		return err
 	}
-	lock, err := config.LockConfig(path)
+	lock, err := config.LockDir(dir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = lock.Close() }()
 	cfg := config.Config{Version: 1}
-	exists := false
 	if _, statErr := os.Lstat(path); statErr == nil {
 		cfg, err = config.LoadFile(path)
 		if err != nil {
 			return err
 		}
-		exists = true
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return statErr
 	}
@@ -324,22 +322,11 @@ func runHostAdd(ctx context.Context, cfgPath string, args []string) error {
 		_ = os.Remove(filepath.Join(dir, tokenName))
 		return err
 	}
-	payload := append(data, '\n')
-	if !exists {
-		if err := config.CreatePrivate(path, payload); err != nil {
-			if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
-				_ = os.Remove(filepath.Join(dir, tokenName))
-			}
-			return err
+	if published, err := config.WriteAtomic(path, append(data, '\n')); err != nil {
+		if !published {
+			_ = os.Remove(filepath.Join(dir, tokenName))
 		}
-	} else {
-		published, err := config.WriteAtomic(path, payload)
-		if err != nil {
-			if !published {
-				_ = os.Remove(filepath.Join(dir, tokenName))
-			}
-			return err
-		}
+		return err
 	}
 	fmt.Println("Saved", path)
 	return nil
@@ -419,7 +406,7 @@ func runHostRemove(cfgPath string, args []string) error {
 	if _, err := os.Lstat(path); err != nil {
 		return err
 	}
-	lock, err := config.LockConfig(path)
+	lock, err := config.LockDir(filepath.Dir(path))
 	if err != nil {
 		return err
 	}

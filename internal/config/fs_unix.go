@@ -58,20 +58,15 @@ func SyncDir(dir string) error {
 	return errClose
 }
 
-func LockConfig(configPath string) (*os.File, error) {
-	dir := filepath.Dir(configPath)
-	if !PrivateDir(dir) {
-		return nil, fmt.Errorf("%s: expected private directory with mode 0700", dir)
-	}
-	lockPath := filepath.Join(dir, "."+filepath.Base(configPath)+".lock")
-	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+func LockDir(dir string) (*os.File, error) {
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode() != 0600 {
+	if err != nil || info.Mode() != os.ModeDir|0700 {
 		_ = f.Close()
-		return nil, fmt.Errorf("%s: expected private regular file with mode 0600", lockPath)
+		return nil, fmt.Errorf("%s: expected private directory with mode 0700", dir)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		_ = f.Close()

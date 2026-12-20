@@ -1,5 +1,7 @@
 # shhwitch
 
+![shhwitch — T3 Automatic Failover Router](docs/assets/shhwitch-hero.jpg)
+
 `shhwitch` automatically switches your T3 accounts for you, handling the exact same switch you'd normally make by hand whenever a subscription runs low. It reads your usage directly from T3 Code, so the moment a model hits its quota, it moves you over to another provider in the same model family. It runs on both macOS and Linux.
 
 ## Install
@@ -147,6 +149,8 @@ Keep config and token files at mode `0600` and their directories at `0700`. Rela
 Exclusions win over inclusions. Email pins reject mismatches. Logins for one account share quota within a workspace. `shhwitch` skips ambiguous workspace identities. It excludes API keys and instances reporting unsupported usage by default. Naming an instance in a host's `allowMeteredInstances` permits **billable traffic** when all compatible subscriptions have confirmed exhaustion.
 
 ## How switching works
+
+![How shhwitch picks the next account: Account B beats fuller Account C because its limit resets sooner, then updates defaults and resumes stopped work](docs/assets/how-shhwitch-works-dark.svg)
 
 Every 30 seconds `shhwitch` ranks accounts within each driver for the selected model. It favors the earliest reset of the longest allowance, then the earliest session reset, then the least remaining quota. It keeps the current instance on a tie. Defaults, fallbacks, favorites, and enabled scheduled tasks each use their own model. A fallback prefers a different account.
 

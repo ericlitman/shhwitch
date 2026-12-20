@@ -1,12 +1,14 @@
 package controller
 
 import (
+	"cmp"
 	"encoding/json"
 	"net/http"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/ericlitman/shhwitch/internal/config"
 	"github.com/ericlitman/shhwitch/internal/quota"
 )
 
@@ -16,6 +18,12 @@ type AccountHealth struct {
 	CheckedAt time.Time      `json:"checkedAt,omitzero"`
 	Metered   bool           `json:"metered,omitempty"`
 	Windows   []quota.Window `json:"windows,omitempty"`
+}
+
+type SnapshotHealth struct {
+	Pools         map[string][]AccountHealth
+	MissingAccess []string
+	Degraded      bool
 }
 
 type hostHealth struct {
@@ -89,7 +97,7 @@ func (s *session) threadsDenied() bool {
 	return s.threadSteerDenied
 }
 
-func (s *session) report(snap quota.Snapshot) {
+func Assess(host config.Host, snap quota.Snapshot) SnapshotHealth {
 	pools := map[string][]AccountHealth{}
 	var missing []string
 	degraded := false
@@ -114,13 +122,26 @@ func (s *session) report(snap quota.Snapshot) {
 		}
 		pools[a.Driver] = append(pools[a.Driver], AccountHealth{id, reason, l.CheckedAt, a.Metered, l.Windows})
 	}
-	for _, id := range s.IncludeInstances {
-		if _, ok := snap.Accounts[id]; !ok && !slices.Contains(s.ExcludeInstances, id) {
+	for _, id := range host.IncludeInstances {
+		if _, ok := snap.Accounts[id]; !ok && !slices.Contains(host.ExcludeInstances, id) {
 			pools["missing"] = append(pools["missing"], AccountHealth{ID: id, Reason: "missing_provider"})
 			degraded = true
 		}
 	}
-	s.change(s.Name, func(h *hostHealth) { h.Pools = pools; h.MissingAccess = missing; h.degraded = degraded || !usable })
+	slices.Sort(missing)
+	for driver := range pools {
+		slices.SortFunc(pools[driver], func(a, b AccountHealth) int { return cmp.Compare(a.ID, b.ID) })
+	}
+	return SnapshotHealth{Pools: pools, MissingAccess: missing, Degraded: degraded || !usable}
+}
+
+func (s *session) report(snap quota.Snapshot) {
+	res := Assess(s.Host, snap)
+	s.change(s.Name, func(h *hostHealth) {
+		h.Pools = res.Pools
+		h.MissingAccess = res.MissingAccess
+		h.degraded = res.Degraded
+	})
 }
 
 func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {

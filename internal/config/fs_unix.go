@@ -3,9 +3,13 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"syscall"
 )
 
@@ -21,7 +25,7 @@ func ReadPrivate(path string) (data []byte, err error) {
 	}()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode() != 0600 {
-		return nil, errors.New("expected private regular file with mode 0600")
+		return nil, fmt.Errorf("%s: expected private regular file with mode 0600", path)
 	}
 	return io.ReadAll(f)
 }
@@ -29,6 +33,16 @@ func ReadPrivate(path string) (data []byte, err error) {
 func PrivateDir(dir string) bool {
 	info, err := os.Lstat(dir)
 	return err == nil && info.IsDir() && info.Mode() == os.ModeDir|0700
+}
+
+func EnsurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	if !PrivateDir(dir) {
+		return fmt.Errorf("%s: expected private directory with mode 0700", dir)
+	}
+	return nil
 }
 
 func SyncDir(dir string) error {
@@ -42,4 +56,93 @@ func SyncDir(dir string) error {
 		return errSync
 	}
 	return errClose
+}
+
+func LockDir(dir string) (*os.File, error) {
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || info.Mode() != os.ModeDir|0700 {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s: expected private directory with mode 0700", dir)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func CreatePrivate(path string, data []byte) (bool, error) {
+	dir := filepath.Dir(path)
+	if !PrivateDir(dir) {
+		return false, fmt.Errorf("%s: expected private directory with mode 0700", dir)
+	}
+	tmp, err := writeTemp(dir, path, data)
+	if err != nil {
+		return false, err
+	}
+	err = os.Link(tmp, path)
+	_ = os.Remove(tmp)
+	if err != nil {
+		return false, err
+	}
+	return true, SyncDir(dir)
+}
+
+func WriteAtomic(path string, data []byte) (bool, error) {
+	dir := filepath.Dir(path)
+	if !PrivateDir(dir) {
+		return false, fmt.Errorf("%s: expected private directory with mode 0700", dir)
+	}
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() || info.Mode() != 0600 {
+			return false, fmt.Errorf("%s: expected private regular file with mode 0600", path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	tmp, err := writeTemp(dir, path, data)
+	if err != nil {
+		return false, err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return false, err
+	}
+	return true, SyncDir(dir)
+}
+
+func writeTemp(dir, path string, data []byte) (string, error) {
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return tmp, nil
+}
+
+func CreateUniqueToken(dir, prefix, configBase, token string) (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	name := prefix + "-" + hex.EncodeToString(b[:]) + ".token"
+	if name == configBase {
+		return "", fmt.Errorf("%s: token file would replace the config", filepath.Join(dir, name))
+	}
+	if _, err := CreatePrivate(filepath.Join(dir, name), []byte(token+"\n")); err != nil {
+		return "", err
+	}
+	return name, nil
 }

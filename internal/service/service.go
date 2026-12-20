@@ -1,6 +1,9 @@
+//go:build unix
+
 package service
 
 import (
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -10,6 +13,12 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
+)
+
+const (
+	label = "com.ericlitman.shhwitch"
+	unit  = "shhwitch.service"
 )
 
 func executable() (string, error) {
@@ -30,19 +39,65 @@ func executable() (string, error) {
 	return path, nil
 }
 
-func command(name string, args ...string) error {
-	cmd := exec.Command(name, args...)
+func command(ctx context.Context, name string, args ...string) error {
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()
 }
 
-func Manage(action, config string) error {
+func writeXMLString(b *strings.Builder, s string) error {
+	b.WriteString("<string>")
+	if err := xml.EscapeText(b, []byte(s)); err != nil {
+		return err
+	}
+	b.WriteString("</string>")
+	return nil
+}
+
+func prepareLogFile(logPath string) error {
+	if err := os.MkdirAll(filepath.Dir(logPath), 0755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		return fmt.Errorf("%s: expected regular log file", logPath)
+	}
+	if info.Mode().Perm() != 0600 {
+		if err := f.Chmod(0600); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	return f.Close()
+}
+
+func bootout(ctx context.Context, target string) error {
+	cmd := exec.CommandContext(ctx, "launchctl", "bootout", target)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	var exitErr *exec.ExitError
+	text := string(out)
+	if (errors.As(err, &exitErr) && exitErr.ExitCode() == 3) || strings.Contains(text, "Could not find service") || strings.Contains(text, "No such process") {
+		return nil
+	}
+	if trimmed := strings.TrimSpace(text); trimmed != "" {
+		return fmt.Errorf("launchctl bootout: %s: %w", trimmed, err)
+	}
+	return fmt.Errorf("launchctl bootout: %w", err)
+}
+
+func Manage(ctx context.Context, action, config string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
 	}
-	const label = "com.ericlitman.shhwitch"
-	const unit = "shhwitch.service"
 	domain := "gui/" + strconv.Itoa(os.Getuid())
 	mac := runtime.GOOS == "darwin"
 	dir, err := os.UserConfigDir()
@@ -58,13 +113,18 @@ func Manage(action, config string) error {
 	switch action {
 	case "status":
 		if mac {
-			return command("launchctl", "print", domain+"/"+label)
+			return command(ctx, "launchctl", "print", domain+"/"+label)
 		}
-		return command("systemctl", "--user", "status", unit)
+		return command(ctx, "systemctl", "--user", "status", unit)
+	case "restart":
+		if mac {
+			return command(ctx, "launchctl", "kickstart", "-k", domain+"/"+label)
+		}
+		return command(ctx, "systemctl", "--user", "restart", unit)
 	case "uninstall":
 		if mac {
-			_ = command("launchctl", "bootout", domain+"/"+label)
-		} else if err = command("systemctl", "--user", "disable", "--now", unit); err != nil {
+			_ = command(ctx, "launchctl", "bootout", domain+"/"+label)
+		} else if err = command(ctx, "systemctl", "--user", "disable", "--now", unit); err != nil {
 			return err
 		}
 		if err = os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -73,7 +133,7 @@ func Manage(action, config string) error {
 		if mac {
 			return nil
 		}
-		return command("systemctl", "--user", "daemon-reload")
+		return command(ctx, "systemctl", "--user", "daemon-reload")
 	case "install":
 		exe, err := executable()
 		if err != nil {
@@ -81,18 +141,28 @@ func Manage(action, config string) error {
 		}
 		var body strings.Builder
 		if mac {
+			logPath := filepath.Join(home, "Library", "Logs", "shhwitch.log")
+			if err := prepareLogFile(logPath); err != nil {
+				return err
+			}
 			fmt.Fprintf(&body, `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>Label</key><string>%s</string>
 <key>ProgramArguments</key><array>`, label)
 			for _, arg := range []string{exe, "run", "--config", config} {
-				body.WriteString("<string>")
-				if err := xml.EscapeText(&body, []byte(arg)); err != nil {
+				if err := writeXMLString(&body, arg); err != nil {
 					return err
 				}
-				body.WriteString("</string>")
 			}
-			body.WriteString(`</array>
+			body.WriteString("</array>\n<key>StandardOutPath</key>")
+			if err := writeXMLString(&body, logPath); err != nil {
+				return err
+			}
+			body.WriteString("\n<key>StandardErrorPath</key>")
+			if err := writeXMLString(&body, logPath); err != nil {
+				return err
+			}
+			body.WriteString(`
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><true/>
 </dict></plist>
@@ -115,14 +185,58 @@ WantedBy=default.target
 			return err
 		}
 		if mac {
-			return command("launchctl", "bootstrap", domain, path)
+			if err = bootout(ctx, domain+"/"+label); err != nil {
+				return err
+			}
+			return command(ctx, "launchctl", "bootstrap", domain, path)
 		}
-		if err = command("systemctl", "--user", "daemon-reload"); err != nil {
+		if err = command(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
 			return err
 		}
-		return command("systemctl", "--user", "enable", "--now", unit)
+		if err = command(ctx, "systemctl", "--user", "enable", unit); err != nil {
+			return err
+		}
+		return command(ctx, "systemctl", "--user", "restart", unit)
 	default:
-		return errors.New("expected service install, uninstall or status")
+		return errors.New("expected service install, uninstall, restart or status")
+	}
+}
+
+func Logs(ctx context.Context, lines int, follow bool) error {
+	if lines < 0 {
+		return errors.New("lines must be >= 0")
+	}
+	switch runtime.GOOS {
+	case "linux":
+		args := []string{"--user", "-u", unit, "--no-pager", "-n", strconv.Itoa(lines)}
+		if follow {
+			args = append(args, "-f")
+		}
+		return command(ctx, "journalctl", args...)
+	case "darwin":
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		logPath := filepath.Join(home, "Library", "Logs", "shhwitch.log")
+		info, err := os.Lstat(logPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%s does not exist; run shhwitch service install", logPath)
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s: expected regular log file", logPath)
+		}
+		args := []string{"-n", strconv.Itoa(lines)}
+		if follow {
+			args = append(args, "-f")
+		}
+		args = append(args, logPath)
+		return command(ctx, "tail", args...)
+	default:
+		return errors.New("service requires Linux or macOS")
 	}
 }
 

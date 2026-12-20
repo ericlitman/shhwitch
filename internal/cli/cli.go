@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -172,6 +173,9 @@ func runInit(ctx context.Context, cfgPath string, args []string) error {
 	}
 	printVerified(h.Name, snap, res)
 	if hf.dryRun {
+		if res.Degraded {
+			return fmt.Errorf("host %s is degraded", h.Name)
+		}
 		return nil
 	}
 	dir := filepath.Dir(path)
@@ -278,6 +282,9 @@ func runHostAdd(ctx context.Context, cfgPath string, args []string) error {
 	}
 	printVerified(h.Name, snap, res)
 	if hf.dryRun {
+		if res.Degraded {
+			return fmt.Errorf("host %s is degraded", h.Name)
+		}
 		return nil
 	}
 	dir := filepath.Dir(path)
@@ -654,6 +661,9 @@ func readHostInput(base, tokenFile string, insecure bool) (string, string, error
 		base = "http://127.0.0.1:3773"
 	}
 	if !config.ValidURL(base, insecure) {
+		if !insecure && config.ValidURL(base, true) {
+			return "", "", errors.New("plain http:// to a non-loopback server requires --allow-insecure-http")
+		}
 		return "", "", errors.New("invalid server URL")
 	}
 	var raw []byte
@@ -705,10 +715,14 @@ func printVerified(name string, snap quota.Snapshot, res controller.SnapshotHeal
 	}
 	for _, driver := range slices.Sorted(maps.Keys(res.Pools)) {
 		for _, a := range res.Pools[driver] {
-			if acc, ok := snap.Accounts[a.ID]; ok && !acc.Enabled {
-				continue
+			var email string
+			if acc, ok := snap.Accounts[a.ID]; ok {
+				if !acc.Enabled {
+					continue
+				}
+				email = strings.TrimSpace(acc.Auth.Email)
 			}
-			printAccount(driver, a)
+			printAccount(driver, a, email)
 		}
 	}
 }
@@ -719,19 +733,30 @@ func printHostPools(missingAccess []string, pools map[string][]controller.Accoun
 	}
 	for _, driver := range slices.Sorted(maps.Keys(pools)) {
 		for _, a := range pools[driver] {
-			printAccount(driver, a)
+			printAccount(driver, a, "")
 		}
 	}
 }
 
-func printAccount(driver string, a controller.AccountHealth) {
+func formatPercent(p float64) string {
+	rounded := math.Round(p*10) / 10
+	if p < 100 && rounded >= 100 {
+		return "<100%"
+	}
+	return fmt.Sprintf("%g%%", rounded)
+}
+
+func printAccount(driver string, a controller.AccountHealth, email string) {
 	fmt.Printf("  %s  %s  %s", driver, a.ID, a.Reason)
-	if a.Metered {
+	if email != "" {
+		fmt.Printf(" email=%s", email)
+	}
+	if a.Metered && a.Reason != "excluded" && a.Reason != "metered" {
 		fmt.Print(" metered")
 	}
 	for _, w := range a.Windows {
 		if w.UsedPercent != nil {
-			fmt.Printf(" %s=%g%% used", w.ID, *w.UsedPercent)
+			fmt.Printf(" %s=%s used", w.ID, formatPercent(*w.UsedPercent))
 		}
 	}
 	fmt.Println()

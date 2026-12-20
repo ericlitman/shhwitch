@@ -112,3 +112,25 @@ func TestParseFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatPercent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   float64
+		want string
+	}{
+		{"zero", 0, "0%"},
+		{"rounded-up", 2.27731466, "2.3%"},
+		{"integer", 42, "42%"},
+		{"rounded-down", 73.92208278, "73.9%"},
+		{"near-hundred-below", 99.94, "99.9%"},
+		{"near-hundred-clamped", 99.96, "<100%"},
+		{"hundred", 100, "100%"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatPercent(tc.in); got != tc.want {
+				t.Fatalf("formatPercent(%v) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

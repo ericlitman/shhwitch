@@ -3,6 +3,7 @@ package controller
 import (
 	"cmp"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"slices"
 	"sync"
@@ -64,11 +65,12 @@ func (c *Controller) change(name string, fn func(*hostHealth)) {
 
 func (c *Controller) record(host, reason string) {
 	c.health.mu.Lock()
-	defer c.health.mu.Unlock()
 	c.health.decisions = append(c.health.decisions, decision{c.now(), host, reason})
 	if len(c.health.decisions) > 100 {
 		c.health.decisions = c.health.decisions[1:]
 	}
+	c.health.mu.Unlock()
+	slog.Info("decision", "host", host, "reason", reason)
 }
 
 func (s *session) deny(scope string) {

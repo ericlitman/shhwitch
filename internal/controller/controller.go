@@ -118,6 +118,7 @@ type session struct {
 
 func (w *watcher) watch(ctx context.Context) {
 	backoff := time.Second
+	loggedDisconnect := false
 	for ctx.Err() == nil {
 		client, err := t3.Connect(ctx, w.Host)
 		if err == nil {
@@ -136,6 +137,9 @@ func (w *watcher) watch(ctx context.Context) {
 			if s.snapshot {
 				backoff = time.Second
 			}
+			if s.snapshot || s.ready {
+				loggedDisconnect = false
+			}
 			if errors.Is(err, t3.ErrSnapshot) {
 				w.valid = false
 			}
@@ -146,6 +150,10 @@ func (w *watcher) watch(ctx context.Context) {
 			return
 		}
 		w.change(w.Name, func(h *hostHealth) { h.State = "disconnected"; h.Reason = "connection_lost" })
+		if ctx.Err() == nil && !loggedDisconnect {
+			slog.Warn("host disconnected", "host", w.Name, "reason", "connection_lost")
+			loggedDisconnect = true
+		}
 		if !w.wait(ctx, w.jitter(backoff)) {
 			return
 		}
@@ -369,6 +377,7 @@ func (s *session) start() {
 
 	if !s.steeringStarted {
 		s.steeringStarted = true
+		slog.Info("watching host", "host", s.Name)
 		s.workers.Go(s.steer)
 		s.workers.Go(func() {
 			for s.wait(s.ctx, poolInterval) {

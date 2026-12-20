@@ -75,24 +75,21 @@ func LockDir(dir string) (*os.File, error) {
 	return f, nil
 }
 
-func CreatePrivate(path string, data []byte) error {
+func CreatePrivate(path string, data []byte) (bool, error) {
 	dir := filepath.Dir(path)
 	if !PrivateDir(dir) {
-		return fmt.Errorf("%s: expected private directory with mode 0700", dir)
+		return false, fmt.Errorf("%s: expected private directory with mode 0700", dir)
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
+	tmp, err := writeTemp(dir, path, data)
 	if err != nil {
-		return err
+		return false, err
 	}
-	_, err = f.Write(data)
-	if err == nil {
-		err = f.Sync()
+	err = os.Link(tmp, path)
+	_ = os.Remove(tmp)
+	if err != nil {
+		return false, err
 	}
-	if err = errors.Join(err, f.Close()); err != nil {
-		_ = os.Remove(path)
-		return err
-	}
-	return SyncDir(dir)
+	return true, SyncDir(dir)
 }
 
 func WriteAtomic(path string, data []byte) (bool, error) {
@@ -107,9 +104,21 @@ func WriteAtomic(path string, data []byte) (bool, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
+	tmp, err := writeTemp(dir, path, data)
 	if err != nil {
 		return false, err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return false, err
+	}
+	return true, SyncDir(dir)
+}
+
+func writeTemp(dir, path string, data []byte) (string, error) {
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
+	if err != nil {
+		return "", err
 	}
 	tmp := f.Name()
 	_, err = f.Write(data)
@@ -118,13 +127,9 @@ func WriteAtomic(path string, data []byte) (bool, error) {
 	}
 	if err = errors.Join(err, f.Close()); err != nil {
 		_ = os.Remove(tmp)
-		return false, err
+		return "", err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return false, err
-	}
-	return true, SyncDir(dir)
+	return tmp, nil
 }
 
 func CreateUniqueToken(dir, prefix, configBase, token string) (string, error) {
@@ -136,7 +141,7 @@ func CreateUniqueToken(dir, prefix, configBase, token string) (string, error) {
 	if name == configBase {
 		return "", fmt.Errorf("%s: token file would replace the config", filepath.Join(dir, name))
 	}
-	if err := CreatePrivate(filepath.Join(dir, name), []byte(token+"\n")); err != nil {
+	if _, err := CreatePrivate(filepath.Join(dir, name), []byte(token+"\n")); err != nil {
 		return "", err
 	}
 	return name, nil

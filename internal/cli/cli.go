@@ -198,7 +198,7 @@ func runInit(ctx context.Context, cfgPath string, args []string) error {
 		_ = os.Remove(filepath.Join(dir, tokenName))
 		return err
 	}
-	if published, err := config.WriteAtomic(path, append(data, '\n')); err != nil {
+	if published, err := config.CreatePrivate(path, append(data, '\n')); err != nil {
 		if !published {
 			_ = os.Remove(filepath.Join(dir, tokenName))
 		}
@@ -290,7 +290,9 @@ func runHostAdd(ctx context.Context, cfgPath string, args []string) error {
 	}
 	defer func() { _ = lock.Close() }()
 	cfg := config.Config{Version: 1}
+	exists := false
 	if _, statErr := os.Lstat(path); statErr == nil {
+		exists = true
 		cfg, err = config.LoadFile(path)
 		if err != nil {
 			return err
@@ -322,7 +324,11 @@ func runHostAdd(ctx context.Context, cfgPath string, args []string) error {
 		_ = os.Remove(filepath.Join(dir, tokenName))
 		return err
 	}
-	if published, err := config.WriteAtomic(path, append(data, '\n')); err != nil {
+	publish := config.WriteAtomic
+	if !exists {
+		publish = config.CreatePrivate
+	}
+	if published, err := publish(path, append(data, '\n')); err != nil {
 		if !published {
 			_ = os.Remove(filepath.Join(dir, tokenName))
 		}

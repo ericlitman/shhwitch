@@ -17,29 +17,31 @@ go install github.com/ericlitman/shhwitch@latest
 On Linux, you can download and verify the latest release binary into `~/.local/bin/shhwitch`:
 
 ```sh
-set -eu
-case "$(uname -m)" in
-  x86_64) arch=amd64 ;;
-  aarch64|arm64) arch=arm64 ;;
-  *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
-esac
-url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/ericlitman/shhwitch/releases/latest)
-tag=${url##*/}
-case "$tag" in
-  v*) ver=${tag#v} ;;
-  *) echo "Could not resolve latest release tag: $url" >&2; exit 1 ;;
-esac
-archive="shhwitch_${ver}_linux_${arch}.tar.gz"
-base="https://github.com/ericlitman/shhwitch/releases/download/${tag}"
-tmp=$(mktemp -d)
-trap 'rm -r "$tmp"' EXIT
-curl -fsSL "$base/$archive" -o "$tmp/$archive"
-curl -fsSL "$base/checksums.txt" -o "$tmp/checksums.txt"
-expected=$(awk -v f="$archive" '$2 == f { print $1; exit }' "$tmp/checksums.txt")
-[ -n "$expected" ] || { echo "Missing checksum for $archive" >&2; exit 1; }
-printf '%s  %s\n' "$expected" "$tmp/$archive" | sha256sum -c -
-tar -xzf "$tmp/$archive" -C "$tmp" shhwitch
-install -Dm755 "$tmp/shhwitch" "$HOME/.local/bin/shhwitch"
+(
+  set -eu
+  case "$(uname -m)" in
+    x86_64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+  esac
+  url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/ericlitman/shhwitch/releases/latest)
+  tag=${url##*/}
+  case "$tag" in
+    v*) ver=${tag#v} ;;
+    *) echo "Could not resolve latest release tag: $url" >&2; exit 1 ;;
+  esac
+  archive="shhwitch_${ver}_linux_${arch}.tar.gz"
+  base="https://github.com/ericlitman/shhwitch/releases/download/${tag}"
+  tmp=$(mktemp -d)
+  trap 'rm -r "$tmp"' EXIT
+  curl -fsSL "$base/$archive" -o "$tmp/$archive"
+  curl -fsSL "$base/checksums.txt" -o "$tmp/checksums.txt"
+  expected=$(awk -v f="$archive" '$2 == f { print $1; exit }' "$tmp/checksums.txt")
+  [ -n "$expected" ] || { echo "Missing checksum for $archive" >&2; exit 1; }
+  printf '%s  %s\n' "$expected" "$tmp/$archive" | sha256sum -c -
+  tar -xzf "$tmp/$archive" -C "$tmp" shhwitch
+  install -Dm755 "$tmp/shhwitch" "$HOME/.local/bin/shhwitch"
+)
 ```
 
 You can also download archives manually for macOS or Linux from [GitHub Releases](https://github.com/ericlitman/shhwitch/releases), verify against `checksums.txt`, extract `shhwitch`, and place it on your `PATH`.

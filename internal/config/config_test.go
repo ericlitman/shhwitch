@@ -68,7 +68,7 @@ func TestOmitzeroRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := CreatePrivate(path, append(raw, '\n')); err != nil {
+	if _, err := CreatePrivate(path, append(raw, '\n')); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := LoadFile(path)
@@ -108,7 +108,7 @@ func TestCreateUniqueTokenCollisionAvoidance(t *testing.T) {
 	if err := EnsurePrivateDir(dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := CreatePrivate(filepath.Join(dir, "default.token"), []byte("local-secret\n")); err != nil {
+	if _, err := CreatePrivate(filepath.Join(dir, "default.token"), []byte("local-secret\n")); err != nil {
 		t.Fatal(err)
 	}
 	seen := map[string]bool{}

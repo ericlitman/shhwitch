@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="880" height="424" viewBox="0 0 880 424" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="shhwitch-quota-flow-dark-title shhwitch-quota-flow-dark-desc" id="how-shhwitch-works-dark-root">
+        <title id="shhwitch-quota-flow-dark-title">How shhwitch picks the next account</title>
+        <desc id="shhwitch-quota-flow-dark-desc">Three accounts for one model enter shhwitch. Account B wins over fuller Account C because its limit resets sooner, then updates defaults and resumes stopped work.</desc>
+        <defs>
+      <style>#how-shhwitch-works-dark-root { --color-paper:   #1c1b19;
+      --color-ink:     #f3f1ec;
+      --color-muted:   #c8c3b8;
+      --color-accent:  #e89a5c;
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace; }
+      #how-shhwitch-works-dark-root { font-family: var(--font-sans); color: var(--color-ink); }
+      #how-shhwitch-works-dark-root .diagram-container { width: 100%; overflow-x: auto; }
+      @media print {
+#how-shhwitch-works-dark-root .diagram-container { overflow-x: visible; }
+}</style>
+          <marker id="how-shhwitch-works-dark-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#c8c3b8"/></marker>
+          <marker id="how-shhwitch-works-dark-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#e89a5c"/></marker>
+          <marker id="how-shhwitch-works-dark-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#e8a070"/></marker>
+        </defs>
+
+        <!-- Clean warm charcoal paper background -->
+        <rect width="100%" height="100%" fill="#1c1b19"/>
+
+        <!-- Zone: Your accounts (drawn before arrows and nodes) -->
+        <rect x="40" y="68" width="248" height="280" rx="8"
+              fill="#f3f1ec" stroke="#f3f1ec" stroke-width="0.8" fill-opacity="0.02" stroke-opacity="0.12"/>
+        <rect x="56" y="60" width="112" height="16" rx="2" fill="#1c1b19"/>
+        <text x="112" y="71" fill="#a39e92" font-size="7.5" font-family="'Geist Mono', ui-monospace, monospace"
+              text-anchor="middle" letter-spacing="0.14em">YOUR ACCOUNTS</text>
+
+        <!-- Connectors (drawn before boxes) -->
+        <!-- Account A (at limit, dashed) -> shhwitch -->
+        <path d="M 272,132 H 300 Q 308,132 308,140 V 184 Q 308,192 316,192 H 340"
+              fill="none" stroke="#c8c3b8" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#how-shhwitch-works-dark-arrow)"/>
+        <!-- Account B (picked, focal accent) -> shhwitch -->
+        <line x1="272" y1="216" x2="340" y2="216"
+              stroke="#e89a5c" stroke-width="1.4" marker-end="url(#how-shhwitch-works-dark-arrow-accent)"/>
+        <!-- Account C (waiting) -> shhwitch -->
+        <path d="M 272,300 H 300 Q 308,300 308,292 V 248 Q 308,240 316,240 H 340"
+              fill="none" stroke="#c8c3b8" stroke-width="1.2" marker-end="url(#how-shhwitch-works-dark-arrow)"/>
+
+        <!-- shhwitch -> Keep defaults ready -->
+        <path d="M 560,192 H 588 Q 596,192 596,184 V 160 Q 596,152 604,152 H 628"
+              fill="none" stroke="#c8c3b8" stroke-width="1.2" marker-end="url(#how-shhwitch-works-dark-arrow)"/>
+        <!-- shhwitch -> Resume stopped work (focal accent) -->
+        <path d="M 560,240 H 588 Q 596,240 596,248 V 272 Q 596,280 604,280 H 628"
+              fill="none" stroke="#e89a5c" stroke-width="1.4" marker-end="url(#how-shhwitch-works-dark-arrow-accent)"/>
+
+        <!-- Editorial callout (top margin, italic serif) -->
+        <text x="452" y="44" fill="#e89a5c" font-size="14" font-style="italic"
+              font-family="'Instrument Serif', 'Noto Serif', serif" text-anchor="middle">Account B beats fuller Account C because Friday resets before Monday</text>
+        <line x1="452" y1="56" x2="452" y2="140" stroke="#e89a5c" stroke-width="1" stroke-dasharray="4,3" stroke-opacity="0.50"/>
+        <circle cx="452" cy="140" r="2.5" fill="#e89a5c"/>
+
+        <!-- Node: Account A (optional / skipped) -->
+        <rect x="56" y="100" width="216" height="64" rx="6" fill="#1c1b19"/>
+        <rect x="56" y="100" width="216" height="64" rx="6" fill="#f3f1ec" stroke="#f3f1ec" stroke-width="1" stroke-dasharray="4,3" fill-opacity="0.02" stroke-opacity="0.22"/>
+        <rect x="196" y="108" width="64" height="16" rx="2" fill="none" stroke="#c8c3b8" stroke-width="0.8" stroke-opacity="0.35"/>
+        <text x="228" y="119" fill="#a39e92" font-size="7.5" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">AT LIMIT</text>
+        <text x="68" y="128" fill="#f3f1ec" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif">Account A</text>
+        <text x="68" y="148" fill="#c8c3b8" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">100% used · resets Thu</text>
+
+        <!-- Node: Account B (focal #1) -->
+        <rect x="56" y="184" width="216" height="64" rx="6" fill="#1c1b19"/>
+        <rect x="56" y="184" width="216" height="64" rx="6" fill="#e89a5c" stroke="#e89a5c" stroke-width="1.2" fill-opacity="0.10"/>
+        <rect x="204" y="192" width="56" height="16" rx="2" fill="none" stroke="#e89a5c" stroke-width="0.8" stroke-opacity="0.55"/>
+        <text x="232" y="203" fill="#e89a5c" font-size="7.5" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PICKED</text>
+        <text x="68" y="212" fill="#f3f1ec" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif">Account B</text>
+        <text x="68" y="232" fill="#c8c3b8" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">62% used · resets Fri</text>
+
+        <!-- Node: Account C (backend / waiting) -->
+        <rect x="56" y="268" width="216" height="64" rx="6" fill="#1c1b19"/>
+        <rect x="56" y="268" width="216" height="64" rx="6" fill="#2a2824" stroke="#f3f1ec" stroke-width="1"/>
+        <rect x="196" y="276" width="64" height="16" rx="2" fill="none" stroke="#f3f1ec" stroke-width="0.8" stroke-opacity="0.35"/>
+        <text x="228" y="287" fill="#a39e92" font-size="7.5" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">WAITING</text>
+        <text x="68" y="296" fill="#f3f1ec" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif">Account C</text>
+        <text x="68" y="316" fill="#c8c3b8" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">20% used · resets Mon</text>
+
+        <!-- Node: shhwitch ranking rule -->
+        <rect x="344" y="148" width="216" height="136" rx="6" fill="#1c1b19"/>
+        <rect x="344" y="148" width="216" height="136" rx="6" fill="#2a2824" stroke="#f3f1ec" stroke-width="1.2"/>
+        <rect x="356" y="160" width="68" height="16" rx="2" fill="none" stroke="#f3f1ec" stroke-width="0.8" stroke-opacity="0.35"/>
+        <text x="390" y="171" fill="#c8c3b8" font-size="7.5" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">SHHWITCH</text>
+        <text x="356" y="200" fill="#f3f1ec" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif">Pick what resets soonest</text>
+        <text x="356" y="224" fill="#c8c3b8" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">1. Main limit resets first</text>
+        <text x="356" y="244" fill="#c8c3b8" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">2. Short limit resets first</text>
+        <text x="356" y="264" fill="#c8c3b8" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">3. Least quota left</text>
+
+        <!-- Node: Keep defaults ready -->
+        <rect x="632" y="104" width="208" height="96" rx="6" fill="#1c1b19"/>
+        <rect x="632" y="104" width="208" height="96" rx="6" fill="#2a2824" stroke="#f3f1ec" stroke-width="1"/>
+        <rect x="644" y="116" width="84" height="16" rx="2" fill="none" stroke="#f3f1ec" stroke-width="0.8" stroke-opacity="0.35"/>
+        <text x="686" y="127" fill="#a39e92" font-size="7.5" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">EVERY 30 SEC</text>
+        <text x="644" y="152" fill="#f3f1ec" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif">Keep defaults ready</text>
+        <text x="644" y="172" fill="#c8c3b8" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">new chats · scheduled tasks</text>
+        <text x="644" y="188" fill="#c8c3b8" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">idle chats move at limit</text>
+
+        <!-- Node: Resume stopped work (focal #2) -->
+        <rect x="632" y="232" width="208" height="96" rx="6" fill="#1c1b19"/>
+        <rect x="632" y="232" width="208" height="96" rx="6" fill="#e89a5c" stroke="#e89a5c" stroke-width="1.2" fill-opacity="0.10"/>
+        <rect x="644" y="244" width="104" height="16" rx="2" fill="none" stroke="#e89a5c" stroke-width="0.8" stroke-opacity="0.55"/>
+        <text x="696" y="255" fill="#e89a5c" font-size="7.5" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">WHEN LIMIT HITS</text>
+        <text x="644" y="280" fill="#f3f1ec" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif">Resume stopped work</text>
+        <text x="644" y="300" fill="#c8c3b8" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">saves switch safely first</text>
+        <text x="644" y="316" fill="#c8c3b8" font-size="9" font-family="'Geist Mono', ui-monospace, monospace">picks up on Account B</text>
+
+        <!-- Legend strip -->
+        <line x1="40" y1="368" x2="840" y2="368" stroke="#f3f1ec" stroke-width="0.8" stroke-opacity="0.12"/>
+        <text x="40" y="384" fill="#a39e92" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.16em">LEGEND</text>
+
+        <rect x="40" y="396" width="14" height="10" rx="2" fill="#e89a5c" stroke="#e89a5c" stroke-width="1" fill-opacity="0.10"/>
+        <text x="60" y="404" fill="#c8c3b8" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Chosen account and resumed work</text>
+
+        <rect x="268" y="396" width="14" height="10" rx="2" fill="#f3f1ec" stroke="#f3f1ec" stroke-width="1" stroke-dasharray="3,2" fill-opacity="0.02" stroke-opacity="0.35"/>
+        <text x="288" y="404" fill="#c8c3b8" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Skipped (at limit)</text>
+
+        <rect x="424" y="396" width="14" height="10" rx="2" fill="#2a2824" stroke="#f3f1ec" stroke-width="1"/>
+        <text x="444" y="404" fill="#c8c3b8" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Ready account or rule</text>
+
+        <text x="840" y="404" fill="#a39e92" font-size="8.5" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end">Pay-per-use accounts stay off unless enabled</text>
+      </svg>

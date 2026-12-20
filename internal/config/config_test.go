@@ -3,8 +3,8 @@
 package config
 
 import (
+	"encoding/hex"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -111,88 +111,24 @@ func TestCreateUniqueTokenCollisionAvoidance(t *testing.T) {
 	if err := CreatePrivate(filepath.Join(dir, "default.token"), []byte("local-secret\n")); err != nil {
 		t.Fatal(err)
 	}
-	hosts := []Host{{Name: "local", BaseURL: "http://127.0.0.1:3773", TokenFile: "default.token"}}
-	refs := ReferencedTokenNames(dir, hosts)
-	got, err := CreateUniqueToken(dir, "default", refs, "new-secret")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got == "default.token" || !strings.HasPrefix(got, "default-") || !strings.HasSuffix(got, ".token") {
-		t.Fatalf("unexpected token filename %q", got)
+	seen := map[string]bool{}
+	for range 2 {
+		got, err := CreateUniqueToken(dir, "default", "config.json", "new-secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		suffix := strings.TrimSuffix(strings.TrimPrefix(got, "default-"), ".token")
+		if _, errHex := hex.DecodeString(suffix); errHex != nil || len(suffix) != 16 || got != "default-"+suffix+".token" || seen[got] {
+			t.Fatalf("unexpected token filename %q", got)
+		}
+		seen[got] = true
+		created, err := ReadPrivate(filepath.Join(dir, got))
+		if err != nil || string(created) != "new-secret\n" {
+			t.Fatalf("created token unexpected: %q, %v", created, err)
+		}
 	}
 	orig, err := ReadPrivate(filepath.Join(dir, "default.token"))
 	if err != nil || string(orig) != "local-secret\n" {
 		t.Fatalf("existing default.token modified: %q, %v", orig, err)
-	}
-	created, err := ReadPrivate(filepath.Join(dir, got))
-	if err != nil || string(created) != "new-secret\n" {
-		t.Fatalf("created token unexpected: %q, %v", created, err)
-	}
-}
-
-func TestRemoveManagedTokenSafety(t *testing.T) {
-	base := t.TempDir()
-	dir := filepath.Join(base, "cfg")
-	other := filepath.Join(base, "other")
-	if err := EnsurePrivateDir(dir); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsurePrivateDir(other); err != nil {
-		t.Fatal(err)
-	}
-
-	write := func(p string) {
-		t.Helper()
-		if err := CreatePrivate(p, []byte("secret\n")); err != nil {
-			t.Fatal(err)
-		}
-	}
-	exists := func(p string) bool {
-		_, err := os.Lstat(p)
-		return err == nil
-	}
-
-	unreferenced := filepath.Join(dir, "drop.token")
-	write(unreferenced)
-
-	aliasTarget := filepath.Join(dir, "shared.token")
-	write(aliasTarget)
-
-	absTarget := filepath.Join(dir, "abs.token")
-	write(absTarget)
-
-	symTarget := filepath.Join(dir, "real.token")
-	write(symTarget)
-	symLink := filepath.Join(dir, "link.token")
-	if err := os.Symlink(symTarget, symLink); err != nil {
-		t.Fatal(err)
-	}
-
-	external := filepath.Join(other, "ext.token")
-	write(external)
-
-	remaining := []Host{
-		{Name: "a", TokenFile: "./shared.token"},
-		{Name: "b", TokenFile: absTarget},
-		{Name: "c", TokenFile: "link.token"},
-	}
-
-	for _, tc := range []struct {
-		tokenFile  string
-		checkPath  string
-		wantExists bool
-	}{
-		{"drop.token", unreferenced, false},
-		{"shared.token", aliasTarget, true},
-		{"abs.token", absTarget, true},
-		{"real.token", symTarget, true},
-		{"link.token", symLink, true},
-		{external, external, true},
-		{"../other/ext.token", external, true},
-	} {
-		RemoveManagedToken(dir, tc.tokenFile, remaining)
-		if got := exists(tc.checkPath); got != tc.wantExists {
-			t.Errorf("RemoveManagedToken(%q): exists(%s) = %t, want %t", tc.tokenFile, tc.checkPath, got, tc.wantExists)
-		}
 	}
 }

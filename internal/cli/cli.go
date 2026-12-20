@@ -178,7 +178,7 @@ func runInit(ctx context.Context, cfgPath string, args []string) error {
 	if err := config.EnsurePrivateDir(dir); err != nil {
 		return err
 	}
-	lock, err := config.LockDir(dir)
+	lock, err := config.LockConfig(path)
 	if err != nil {
 		return err
 	}
@@ -188,7 +188,7 @@ func runInit(ctx context.Context, cfgPath string, args []string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	tokenName, err := config.CreateUniqueToken(dir, h.Name, nil, token)
+	tokenName, err := config.CreateUniqueToken(dir, h.Name, filepath.Base(path), token)
 	if err != nil {
 		return err
 	}
@@ -284,7 +284,7 @@ func runHostAdd(ctx context.Context, cfgPath string, args []string) error {
 	if err := config.EnsurePrivateDir(dir); err != nil {
 		return err
 	}
-	lock, err := config.LockDir(dir)
+	lock, err := config.LockConfig(path)
 	if err != nil {
 		return err
 	}
@@ -309,15 +309,12 @@ func runHostAdd(ctx context.Context, cfgPath string, args []string) error {
 	} else if !config.ValidNewHostName(h.Name) {
 		return fmt.Errorf("invalid host name %q", h.Name)
 	}
-	refs := config.ReferencedTokenNames(dir, cfg.Hosts)
-	tokenName, err := config.CreateUniqueToken(dir, tokenPrefix(h.Name), refs, token)
+	tokenName, err := config.CreateUniqueToken(dir, tokenPrefix(h.Name), filepath.Base(path), token)
 	if err != nil {
 		return err
 	}
 	h.TokenFile = tokenName
-	oldTokenFile := ""
 	if idx >= 0 {
-		oldTokenFile = cfg.Hosts[idx].TokenFile
 		cfg.Hosts[idx] = h
 	} else {
 		cfg.Hosts = append(cfg.Hosts, h)
@@ -342,9 +339,6 @@ func runHostAdd(ctx context.Context, cfgPath string, args []string) error {
 				_ = os.Remove(filepath.Join(dir, tokenName))
 			}
 			return err
-		}
-		if oldTokenFile != "" {
-			config.RemoveManagedToken(dir, oldTokenFile, cfg.Hosts)
 		}
 	}
 	fmt.Println("Saved", path)
@@ -425,8 +419,7 @@ func runHostRemove(cfgPath string, args []string) error {
 	if _, err := os.Lstat(path); err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	lock, err := config.LockDir(dir)
+	lock, err := config.LockConfig(path)
 	if err != nil {
 		return err
 	}
@@ -451,7 +444,6 @@ func runHostRemove(cfgPath string, args []string) error {
 	if _, err := config.WriteAtomic(path, append(data, '\n')); err != nil {
 		return err
 	}
-	config.RemoveManagedToken(dir, removed.TokenFile, cfg.Hosts)
 	fmt.Printf("Removed %s from %s\n", removed.Name, path)
 	return nil
 }
@@ -473,12 +465,17 @@ func runCheck(ctx context.Context, cfgPath string, args []string) error {
 	if err != nil {
 		return err
 	}
-	cfg, err := config.Load(path)
+	cfg, err := config.LoadFile(path)
 	if err != nil {
 		return err
 	}
 	var failed []string
 	for _, h := range cfg.Hosts {
+		if err := config.LoadHostToken(path, &h); err != nil {
+			fmt.Printf("%s  error  %v\n", h.Name, err)
+			failed = append(failed, h.Name)
+			continue
+		}
 		var srvCfg quota.ServerConfig
 		if err := t3.Verify(ctx, h, &srvCfg); err != nil {
 			fmt.Printf("%s  error  %v\n", h.Name, err)

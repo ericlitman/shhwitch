@@ -124,12 +124,6 @@ func Load(path string) (Config, error) {
 		return c, err
 	}
 	c.HealthAddr = EffectiveHealthAddr(c)
-	resolve := func(p string) string {
-		if filepath.IsAbs(p) {
-			return p
-		}
-		return filepath.Join(filepath.Dir(path), p)
-	}
 	if c.StateDir == "" {
 		base := os.Getenv("XDG_STATE_HOME")
 		if !filepath.IsAbs(base) {
@@ -141,19 +135,29 @@ func Load(path string) (Config, error) {
 		}
 		c.StateDir = filepath.Join(base, "shhwitch")
 	}
-	c.StateDir = resolve(c.StateDir)
+	c.StateDir = resolve(path, c.StateDir)
 	for n := range c.Hosts {
-		h := &c.Hosts[n]
-		h.Name = strings.TrimSpace(h.Name)
-		h.BaseURL = strings.TrimRight(h.BaseURL, "/")
-		raw, err := Read(resolve(h.TokenFile))
-		if err != nil {
-			return c, fmt.Errorf("read token for %s: %w", h.Name, err)
-		}
-		h.Token, err = ParseToken(raw)
-		if err != nil {
+		if err := LoadHostToken(path, &c.Hosts[n]); err != nil {
 			return c, err
 		}
 	}
 	return c, nil
+}
+
+func LoadHostToken(configPath string, h *Host) error {
+	h.Name = strings.TrimSpace(h.Name)
+	h.BaseURL = strings.TrimRight(h.BaseURL, "/")
+	raw, err := Read(resolve(configPath, h.TokenFile))
+	if err != nil {
+		return fmt.Errorf("read token for %s: %w", h.Name, err)
+	}
+	h.Token, err = ParseToken(raw)
+	return err
+}
+
+func resolve(configPath, p string) string {
+	if filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(filepath.Dir(configPath), p)
 }

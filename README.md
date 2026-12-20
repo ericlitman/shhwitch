@@ -109,7 +109,7 @@ shhwitch host remove studio2
 shhwitch service restart
 ```
 
-`host add` verifies the server live before writing and refuses duplicate host names unless `--replace` is passed. `--replace` replaces the entire host entry, including all filter and email-pin fields. `shhwitch` loads its configuration at startup, so run `shhwitch service restart` after adding, replacing, or removing hosts. `host remove` refuses to remove the last remaining host and deletes the old managed token file when no remaining host references it.
+`host add` verifies the server live before writing and refuses duplicate host names unless `--replace` is passed. `--replace` replaces the entire host entry, including all filter and email-pin fields. `shhwitch` loads its configuration at startup, so run `shhwitch service restart` after adding, replacing, or removing hosts. `host remove` refuses to remove the last remaining host. `host add --replace` and `host remove` leave token files on disk.
 
 On Linux the config defaults to `$XDG_CONFIG_HOME/shhwitch/config.json` or `~/.config/shhwitch/config.json`. On macOS it defaults to `~/Library/Application Support/shhwitch/config.json`. Override the path with `SHHWITCH_CONFIG` or `--config PATH`. The flag takes precedence.
 

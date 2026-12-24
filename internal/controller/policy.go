@@ -31,11 +31,14 @@ type thread struct {
 	PendingRuntimeRequest, DelegatedFrom                                         *json.RawMessage
 	PendingGuestMessageCount, RunningSubagentCount                               int
 	PendingBackgroundTasks                                                       []json.RawMessage
-	Lineage                                                                      struct{ RelationshipToParent string }
+	Lineage                                                                      struct {
+		RelationshipToParent string
+		WorkflowStep         bool
+	}
 }
 
 func (t thread) retired() bool {
-	return t.ArchivedAt != nil || t.SettledOverride == "settled" || t.Lineage.RelationshipToParent == "subagent" || t.DelegatedFrom != nil
+	return t.ArchivedAt != nil || t.SettledOverride == "settled" || t.Lineage.RelationshipToParent == "subagent" || t.Lineage.WorkflowStep || t.DelegatedFrom != nil
 }
 
 func (t thread) autoSnoozed() bool {

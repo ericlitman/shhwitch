@@ -154,7 +154,7 @@ Exclusions win over inclusions. Email pins reject mismatches. Logins for one acc
 
 Every 30 seconds `shhwitch` ranks accounts within each driver for the selected model. It favors the earliest reset of the longest allowance, then the earliest session reset, then the least remaining quota. It keeps the current instance on a tie. Defaults, fallbacks, favorites, and enabled scheduled tasks each use their own model. A fallback prefers a different account.
 
-Idle threads move on exhaustion. Threads bound exclusively to managed fresh-session tasks can move earlier. Manual snoozes stay in effect. A failed run can continue through T3's automatic quota snooze. An open pull request monitor alone does not block recovery.
+Idle threads move on exhaustion. Threads bound exclusively to managed fresh-session tasks can move earlier. Manual snoozes stay in effect. A failed run can continue through T3's automatic quota snooze. An open pull request monitor alone does not block recovery. Threads that a T3 workflow starts are left alone, because the workflow switches accounts itself.
 
 `shhwitch` requests a fresh reading after a usage-limit failure and checks the thread again before continuing. It saves the intended continuation before sending it and reconciles uncertain sends after restart. A missing confirmation after 60 seconds leaves the failure pending until T3 publishes evidence. Muse relies on live session reports. Unknown Antigravity model families stay on their current account.
 

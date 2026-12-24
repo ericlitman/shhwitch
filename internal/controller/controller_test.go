@@ -315,6 +315,35 @@ func TestIdleSteeringRespectsSnoozeAndRefreshesAgingLogin(t *testing.T) {
 	}
 }
 
+func TestThreadsOwnedElsewhereAreLeftAlone(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name    string
+		lineage fields
+		want    bool
+	}{
+		{"ordinary", fields{"parentThreadId": nil, "relationshipToParent": nil, "rootThreadId": "thread"}, true},
+		{"subagent", fields{"parentThreadId": "parent", "relationshipToParent": "subagent", "rootThreadId": "parent"}, false},
+		{"workflow agent", fields{"parentThreadId": nil, "relationshipToParent": nil, "rootThreadId": "thread", "workflowStep": true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var failed, idle thread
+			if err := json.Unmarshal(encoded(fields{"id": "thread", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "run", "lineage": tc.lineage}), &failed); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(encoded(fields{"id": "thread", "status": "completed", "latestRunId": "run", "lineage": tc.lineage}), &idle); err != nil {
+				t.Fatal(err)
+			}
+			if got := failed.eligible(now); got != tc.want {
+				t.Errorf("eligible = %v, want %v", got, tc.want)
+			}
+			if got := idle.steerable(now); got != tc.want {
+				t.Errorf("steerable = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestReplayKeepsSubscriptionSiblingOfMeteredTarget(t *testing.T) {
 	now := time.Now()
 	providers := []fields{provider("source", "codex", "gpt", now, 100), provider("paid", "codex", "gpt", now, 10), provider("sibling", "codex", "gpt", now, 10)}

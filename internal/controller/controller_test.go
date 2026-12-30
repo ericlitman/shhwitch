@@ -850,66 +850,101 @@ func TestSkippedFailureWakesOnlyOnItsOwnExhaustion(t *testing.T) {
 }
 
 func TestPreExistingExhaustionStillProbesBeforeConfirm(t *testing.T) {
-	p, _, stop := startWith(t, filepath.Join(t.TempDir(), "state"), nil)
-	now := time.Now().UTC()
-	reset := now.Add(time.Hour)
-	providers := []fields{
-		antigravityProvider("source", now.Add(-time.Minute), 100, 12.3, &reset),
-		antigravityProvider("target", now, 50, 20, nil),
-	}
-	p.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": serverConfig(providers, fields{})})
-	p.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
-	failed := fields{"id": "thread", "providerInstanceId": "source", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "run"}
-	p.chunk("orchestration.subscribeShell",
-		fields{"kind": "snapshot", "snapshot": fields{"threads": []fields{{"id": "thread", "status": "running"}}}},
-		fields{"kind": "thread.patched", "location": "active", "threadId": "thread", "patch": failed, "sequence": 1},
-	)
-	proj := fields{
-		"thread": failed,
-		"runs": []fields{{
-			"id": "run", "status": "failed", "providerInstanceId": "source", "rootNodeId": "node",
-			"completedAt":    now.Add(-time.Second),
-			"modelSelection": fields{"instanceId": "source", "model": "gemini-pro"},
-		}},
-		"runtimeRequests": []fields{},
-		"turnItems":       []fields{{"type": "error", "status": "failed", "nodeId": "node", "runId": "run", "failure": fields{"class": "usage_limit", "resetAt": reset}}},
-	}
-	refreshed := false
-	for {
-		req := p.read()
-		if req["_tag"] == "Ack" {
-			continue
-		}
-		switch req["tag"] {
-		case "orchestration.getThreadProjection":
-			p.reply(req, proj)
-		case "orchestration.getThreadFamily":
-			p.reply(req, fields{"threads": []fields{failed}})
-		case "server.refreshProviders":
-			payload := req["payload"].(fields)
-			if refreshed || payload["instanceId"] != "source" || payload["fresh"] != true || payload["limitsOnly"] != true {
-				t.Fatal(payload)
+	for _, tc := range []struct {
+		name           string
+		initial, fresh func(checked, reset time.Time) fields
+	}{
+		{
+			name: "unchanged windows",
+			initial: func(checked, reset time.Time) fields {
+				return antigravityProvider("source", checked, 100, 12.3, &reset)
+			},
+			fresh: func(checked, reset time.Time) fields {
+				return antigravityProvider("source", checked, 100, 12.3, &reset)
+			},
+		},
+		{
+			name: "drifting non-blocked windows",
+			initial: func(checked, reset time.Time) fields {
+				p := antigravityProvider("source", checked, 83.9, 12.3, nil)
+				limits := p["usageLimits"].(fields)
+				limits["windows"] = append([]fields{{"id": "gemini-5h", "kind": "session", "usedPercent": 100, "resetsAt": reset}}, limits["windows"].([]fields)...)
+				return p
+			},
+			fresh: func(checked, reset time.Time) fields {
+				p := antigravityProvider("source", checked, 83.7, 12.4, nil)
+				limits := p["usageLimits"].(fields)
+				limits["windows"] = append([]fields{{"id": "gemini-5h", "kind": "session", "usedPercent": 100, "resetsAt": reset}}, limits["windows"].([]fields)...)
+				return p
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, ctl, stop := startWith(t, filepath.Join(t.TempDir(), "state"), nil)
+			now := time.Now().UTC()
+			reset := now.Add(time.Hour)
+			providers := []fields{
+				tc.initial(now.Add(-time.Minute), reset),
+				antigravityProvider("target", now, 50, 20, nil),
 			}
-			refreshed = true
-			p.reply(req, fields{"providers": []fields{}})
-			providers[0] = antigravityProvider("source", now, 100, 12.3, &reset)
-			p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
-		case "server.getConfig":
-			p.reply(req, serverConfig(providers, fields{}))
-		case "orchestration.dispatchCommand":
-			if !refreshed {
-				t.Fatal("dispatched without probing pre-existing exhaustion")
+			p.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": serverConfig(providers, fields{})})
+			p.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
+			failed := fields{"id": "thread", "providerInstanceId": "source", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "run"}
+			p.chunk("orchestration.subscribeShell",
+				fields{"kind": "snapshot", "snapshot": fields{"threads": []fields{{"id": "thread", "status": "running"}}}},
+				fields{"kind": "thread.patched", "location": "active", "threadId": "thread", "patch": failed, "sequence": 1},
+			)
+			proj := fields{
+				"thread": failed,
+				"runs": []fields{{
+					"id": "run", "status": "failed", "providerInstanceId": "source", "rootNodeId": "node",
+					"completedAt":    now.Add(-time.Second),
+					"modelSelection": fields{"instanceId": "source", "model": "gemini-pro"},
+				}},
+				"runtimeRequests": []fields{},
+				"turnItems":       []fields{{"type": "error", "status": "failed", "nodeId": "node", "runId": "run", "failure": fields{"class": "usage_limit", "resetAt": reset}}},
 			}
-			cmd := req["payload"].(fields)
-			if cmd["threadId"] != "thread" || cmd["modelSelection"].(fields)["instanceId"] != "target" {
-				t.Fatal(cmd)
+			refreshed := false
+			for {
+				req := p.read()
+				if req["_tag"] == "Ack" {
+					continue
+				}
+				switch req["tag"] {
+				case "orchestration.getThreadProjection":
+					p.reply(req, proj)
+				case "orchestration.getThreadFamily":
+					p.reply(req, fields{"threads": []fields{failed}})
+				case "server.refreshProviders":
+					payload := req["payload"].(fields)
+					if refreshed || payload["instanceId"] != "source" || payload["fresh"] != true || payload["limitsOnly"] != true {
+						t.Fatal(payload)
+					}
+					refreshed = true
+					p.reply(req, fields{"providers": []fields{}})
+					providers[0] = tc.fresh(now, reset)
+					p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
+				case "server.getConfig":
+					p.reply(req, serverConfig(providers, fields{}))
+				case "orchestration.dispatchCommand":
+					if !refreshed {
+						t.Fatal("dispatched without probing pre-existing exhaustion")
+					}
+					if hasDecision(ctl, "quota_unconfirmed") {
+						t.Fatal("recorded quota_unconfirmed before dispatch")
+					}
+					cmd := req["payload"].(fields)
+					if cmd["threadId"] != "thread" || cmd["modelSelection"].(fields)["instanceId"] != "target" {
+						t.Fatal(cmd)
+					}
+					p.reply(req, fields{})
+					stop()
+					return
+				default:
+					t.Fatal(req)
+				}
 			}
-			p.reply(req, fields{})
-			stop()
-			return
-		default:
-			t.Fatal(req)
-		}
+		})
 	}
 }
 

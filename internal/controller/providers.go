@@ -232,8 +232,7 @@ func (s *session) confirm(ctx context.Context, source quota.Account, model strin
 		checked := a.UsageLimits.CheckedAt
 		newer := checked.After(source.UsageLimits.CheckedAt) && !checked.Before(completed)
 		transition := (!before.Exhausted || a.Driver == "muse") && !checked.Before(completed) && !checked.Before(source.UsageLimits.CheckedAt)
-		unrelated := source.UsageLimits.CheckedAt.Before(completed) && !reflect.DeepEqual(a.UsageLimits.Windows, source.UsageLimits.Windows) && reflect.DeepEqual(before.Blocked, r.Blocked)
-		current := transition || newer && !unrelated
+		current := transition || newer
 		if delayed {
 			current = checked.After(seen)
 		}

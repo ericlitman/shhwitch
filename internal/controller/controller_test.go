@@ -302,7 +302,7 @@ func TestPersistentProbeFailureCannotConfirmExhaustion(t *testing.T) {
 		s := session{
 			watcher:   &watcher{Controller: New(config.Config{}, nil)},
 			updated:   make(chan struct{}),
-			refreshes: map[string]*refreshState{"source": {fresh: true}},
+			refreshes: map[string]*refreshState{"source": {fresh: true, stopWait: func() {}}},
 		}
 		now := time.Now()
 		source := provider("source", "codex", "gpt", now.Add(-time.Minute), 100)
@@ -669,12 +669,14 @@ func TestConfirmDelayedRetryIgnoresOtherReadings(t *testing.T) {
 				}
 				publish("snapshot", provider("source", "codex", "gpt", now.Add(-time.Minute), 10))
 				snap, _ := s.current()
+				prior.previous = snap.Accounts["source"]
 				var confirmed, skipped bool
 				done := make(chan struct{})
 				go func() {
 					confirmed, skipped = s.confirm(t.Context(), snap.Accounts["source"], "gpt", now, nil)
 					close(done)
 				}()
+				synctest.Wait()
 				publish("providerStatuses", provider("source", "codex", "gpt", now.Add(2*time.Second), 10))
 				if tc.duringWait != nil {
 					tc.duringWait["usageLimits"].(fields)["checkedAt"] = now.Add(time.Second)
@@ -698,6 +700,36 @@ func TestConfirmDelayedRetryIgnoresOtherReadings(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestFreshRefreshCoalescesOnlyUntilItsReadingArrives(t *testing.T) {
+	now := time.Now()
+	s := session{watcher: &watcher{Controller: New(config.Config{}, nil)}, updated: make(chan struct{})}
+	publish := func(kind string, checked time.Time, used int) {
+		cfg := serverConfig([]fields{provider("source", "codex", "gpt", checked, used)}, fields{})
+		if err := s.configItem(encoded(fields{"type": kind, "config": cfg, "payload": cfg})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish("snapshot", now.Add(-time.Minute), 10)
+	snap, _ := s.current()
+	waitCtx, stopWait := context.WithCancel(t.Context())
+	defer stopWait()
+	running := &refreshState{fresh: true, previous: snap.Accounts["source"], done: make(chan struct{}), stopWait: stopWait}
+	s.refreshes = map[string]*refreshState{"source": running}
+
+	publish("providerStatuses", now.Add(-time.Minute), 10)
+	if got := s.refresh("source", true, false); got != running.done || running.next != nil || waitCtx.Err() != nil {
+		t.Fatal("unchanged reading did not coalesce onto the running refresh")
+	}
+	publish("providerStatuses", now, 100)
+	queued := s.refresh("source", true, false)
+	if queued == running.done || queued != running.next || waitCtx.Err() == nil {
+		t.Fatal("changed reading did not queue a new probe")
+	}
+	if got := s.refresh("source", true, false); got != queued {
+		t.Fatal("second caller did not coalesce onto the queued probe")
 	}
 }
 
@@ -759,6 +791,9 @@ func TestLateExhaustionIgnoresMismatchedAndElapsedReset(t *testing.T) {
 			ctl.now = func() time.Time { return time.Now().Add(time.Duration(elapsed.Load())) }
 		})
 		r.skipTransient()
+		r.providers[1] = antigravityProvider("target", r.base.Add(2*time.Hour), 50, 20, nil)
+		r.push(2*time.Hour-time.Second, 10, 12.4, nil)
+		r.quiet()
 		elapsed.Store(int64(2 * time.Hour))
 		r.push(2*time.Hour, 100, 12.4, &future)
 		r.quiet()

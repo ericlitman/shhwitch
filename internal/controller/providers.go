@@ -123,6 +123,7 @@ func canRefresh(a quota.Account) bool {
 
 type refreshState struct {
 	fresh      bool
+	previous   quota.Account
 	done, next chan struct{}
 	stopWait   context.CancelFunc
 }
@@ -136,7 +137,9 @@ func (s *session) refresh(id string, fresh, force bool) <-chan struct{} {
 		s.startRefresh(id, fresh, done)
 		return done
 	}
-	if !force && (!fresh || st.fresh) {
+	current := quota.Discover(s.Host, s.server, s.serverNow()).Accounts[id]
+	updated := current.Key != st.previous.Key || !reflect.DeepEqual(current.UsageLimits, st.previous.UsageLimits)
+	if !force && (!fresh || st.fresh && !updated) {
 		return st.done
 	}
 	if st.next == nil {
@@ -152,9 +155,8 @@ func (s *session) startRefresh(id string, fresh bool, done chan struct{}) {
 		return
 	}
 	waitCtx, stopWait := context.WithCancel(s.ctx)
-	st := &refreshState{fresh: fresh, done: done, stopWait: stopWait}
+	st := &refreshState{fresh: fresh, previous: quota.Discover(s.Host, s.server, s.serverNow()).Accounts[id], done: done, stopWait: stopWait}
 	s.refreshes[id] = st
-	previous := quota.Discover(s.Host, s.server, s.serverNow()).Accounts[id]
 	var updates <-chan struct{} = s.updated
 	s.workers.Go(func() {
 		defer func() {
@@ -189,7 +191,7 @@ func (s *session) startRefresh(id string, fresh bool, done chan struct{}) {
 				var snap quota.Snapshot
 				snap, updates = s.current()
 				a := snap.Accounts[id]
-				if a.Key != previous.Key || !reflect.DeepEqual(a.UsageLimits, previous.UsageLimits) {
+				if a.Key != st.previous.Key || !reflect.DeepEqual(a.UsageLimits, st.previous.UsageLimits) {
 					return
 				}
 			}

@@ -11,7 +11,10 @@ import (
 	"github.com/ericlitman/shhwitch/internal/quota"
 )
 
-const pullRequestWatchTaskIDPrefix = "pull-request-watch:"
+const (
+	pullRequestWatchTaskIDPrefix = "pull-request-watch:"
+	delegatedTaskIDPrefix        = "node:delegated-task:"
+)
 
 type limitRecovery struct {
 	RunID   string
@@ -47,24 +50,44 @@ func (t thread) autoSnoozed() bool {
 		t.SnoozedUntil.Equal(*t.LimitRecovery.ResetAt)
 }
 
-func isPullRequestWatchTask(raw json.RawMessage) bool {
-	var task struct{ TaskID, Kind string }
-	return json.Unmarshal(raw, &task) == nil && task.Kind == "monitor" && strings.HasPrefix(task.TaskID, pullRequestWatchTaskIDPrefix) && len(task.TaskID) > len(pullRequestWatchTaskIDPrefix)
+func hasPrefixedID(id, prefix string) bool {
+	return strings.HasPrefix(id, prefix) && len(id) > len(prefix)
 }
 
-func (t thread) hasBlockingBackgroundTasks() bool {
+func (t thread) hasBlockingBackgroundWork() bool {
+	if len(t.PendingBackgroundTasks) == 0 {
+		return t.RunningSubagentCount > 0
+	}
+	seenTasks := map[string]bool{}
+	seenChildren := map[string]bool{}
+	delegated := 0
 	for _, raw := range t.PendingBackgroundTasks {
-		if !isPullRequestWatchTask(raw) {
+		var task struct{ TaskID, Kind, ChildThreadID string }
+		if json.Unmarshal(raw, &task) != nil {
+			return true
+		}
+		switch {
+		case task.Kind == "monitor" && hasPrefixedID(task.TaskID, pullRequestWatchTaskIDPrefix):
+		case task.Kind == "subagent" && hasPrefixedID(task.TaskID, delegatedTaskIDPrefix):
+			duplicate := seenTasks[task.TaskID] || (task.ChildThreadID != "" && seenChildren[task.ChildThreadID])
+			seenTasks[task.TaskID] = true
+			if task.ChildThreadID != "" {
+				seenChildren[task.ChildThreadID] = true
+			}
+			if !duplicate {
+				delegated++
+			}
+		default:
 			return true
 		}
 	}
-	return false
+	return t.RunningSubagentCount > delegated
 }
 
 func (t thread) eligible(now time.Time) bool {
 	return t.ID != "" && t.Status == "failed" && t.LastErrorClass == "usage_limit" && t.LatestRunID != "" &&
 		t.ActiveRunID == nil && !t.HandoffBlocked && !t.retired() && (t.SnoozedUntil == nil || !t.SnoozedUntil.After(now) || t.autoSnoozed()) &&
-		t.PendingRuntimeRequest == nil && t.PendingGuestMessageCount == 0 && !t.hasBlockingBackgroundTasks() && t.RunningSubagentCount == 0
+		t.PendingRuntimeRequest == nil && t.PendingGuestMessageCount == 0 && !t.hasBlockingBackgroundWork()
 }
 
 func (t thread) steerable(now time.Time) bool {
@@ -78,7 +101,7 @@ func (t thread) steerable(now time.Time) bool {
 	case "running", "queued", "preparing", "starting", "waiting":
 		return false
 	}
-	if t.PendingRuntimeRequest != nil || t.PendingGuestMessageCount != 0 || t.hasBlockingBackgroundTasks() || t.RunningSubagentCount != 0 {
+	if t.PendingRuntimeRequest != nil || t.PendingGuestMessageCount != 0 || t.hasBlockingBackgroundWork() {
 		return false
 	}
 	return (t.Status != "failed" || t.LastErrorClass != "usage_limit") && t.LimitRecovery == nil

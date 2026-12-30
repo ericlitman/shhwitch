@@ -154,7 +154,17 @@ func (s *session) evaluate(ctx context.Context, id string, t thread) {
 		return
 	}
 	reset := r.resetAt
-	if !s.confirm(ctx, source, slug, *r.CompletedAt, reset) {
+	s.mu.Lock()
+	delete(s.skipped, id)
+	s.mu.Unlock()
+	confirmed, skipped := s.confirm(ctx, source, slug, *r.CompletedAt, reset)
+	if skipped {
+		s.mu.Lock()
+		s.skipped[id] = skippedFailure{runID: r.ID, instanceID: source.InstanceID, accountKey: source.Key, model: slug, metered: source.Metered, completed: *r.CompletedAt, reset: reset}
+		s.wakeSkipped(quota.Discover(s.Host, s.server, s.serverNow()))
+		s.mu.Unlock()
+	}
+	if !confirmed {
 		return
 	}
 	final, projection, ok := s.checkThread(ctx, t)

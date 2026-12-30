@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -23,6 +24,7 @@ type fields = map[string]any
 type peer struct {
 	*testing.T
 	*websocket.Conn
+	conns   chan *websocket.Conn
 	streams map[string]string
 }
 
@@ -63,24 +65,31 @@ func startWith(t *testing.T, dir string, configure func(*Controller)) (peer, *Co
 	go func() { ctl.Run(ctx); close(done) }()
 	stop := sync.OnceFunc(func() { cancel(); <-done; srv.Close(); _ = j.Close() })
 	t.Cleanup(stop)
-	p := peer{T: t, streams: map[string]string{}}
+	p := peer{T: t, conns: conns, streams: map[string]string{}}
+	p.connect()
+	return p, ctl, stop
+}
+
+func (p *peer) connect() {
+	p.Helper()
 	select {
-	case p.Conn = <-conns:
+	case p.Conn = <-p.conns:
 	case <-time.After(5 * time.Second):
-		t.Fatal("no connection")
+		p.Fatal("no connection")
 	}
-	t.Cleanup(func() { _ = p.Close() })
+	conn := p.Conn
+	p.Cleanup(func() { _ = conn.Close() })
 	if err := p.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
+		p.Fatal(err)
 	}
+	clear(p.streams)
 	for range 3 {
 		req := p.read()
 		p.streams[req["tag"].(string)] = req["id"].(string)
 	}
 	if p.streams["subscribeServerConfig"] == "" || p.streams["orchestration.subscribeShell"] == "" || p.streams["scheduledTasks.subscribe"] == "" {
-		t.Fatal(p.streams)
+		p.Fatal(p.streams)
 	}
-	return p, ctl, stop
 }
 
 type waitGate struct {
@@ -310,7 +319,7 @@ func TestPersistentProbeFailureCannotConfirmExhaustion(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		if s.confirm(ctx, snap.Accounts["source"], "gpt", now, nil) {
+		if confirmed, _ := s.confirm(ctx, snap.Accounts["source"], "gpt", now, nil); confirmed {
 			t.Fatal("failed probe confirmed exhaustion")
 		}
 	})
@@ -463,520 +472,346 @@ func TestReplayKeepsSubscriptionSiblingOfMeteredTarget(t *testing.T) {
 	}
 }
 
-func TestConfirmDelayedRetryRefreshesAndSwitches(t *testing.T) {
-	gate := newWaitGate()
-	p, _, stop := startWith(t, filepath.Join(t.TempDir(), "state"), func(ctl *Controller) {
-		ctl.wait = gate.wait
+type recovery struct {
+	peer
+	ctl         *Controller
+	gate        *waitGate
+	base        time.Time
+	providers   []fields
+	failed      fields
+	projection  fields
+	configReads int
+}
+
+func startRecovery(t *testing.T, reset *time.Time, configure func(*Controller)) *recovery {
+	t.Helper()
+	r := &recovery{gate: newWaitGate(), base: time.Now().UTC()}
+	r.peer, r.ctl, _ = startWith(t, filepath.Join(t.TempDir(), "state"), func(ctl *Controller) {
+		ctl.wait = r.gate.wait
+		if configure != nil {
+			configure(ctl)
+		}
 	})
-	now := time.Now().UTC()
-	providers := []fields{
-		provider("source", "antigravity", "gemini-pro", now.Add(-time.Minute), 10),
-		provider("target", "antigravity", "gemini-pro", now, 50),
+	r.providers = []fields{
+		antigravityProvider("source", r.base.Add(-time.Minute), 10, 12.3, nil),
+		antigravityProvider("target", r.base, 50, 20, nil),
 	}
-	p.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": serverConfig(providers, fields{})})
-	p.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
-	failed1 := fields{"id": "thread1", "providerInstanceId": "source", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "run1"}
-	failed2 := fields{"id": "thread2", "providerInstanceId": "source", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "run2"}
-	p.chunk("orchestration.subscribeShell",
-		fields{"kind": "snapshot", "snapshot": fields{"threads": []fields{{"id": "thread1", "status": "running"}, {"id": "thread2", "status": "running"}}}},
-		fields{"kind": "thread.patched", "location": "active", "threadId": "thread1", "patch": failed1, "sequence": 1},
+	failure := fields{"class": "usage_limit"}
+	if reset != nil {
+		failure["resetAt"] = *reset
+	}
+	r.failed = fields{"id": "thread", "providerInstanceId": "source", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "run"}
+	r.projection = fields{
+		"thread": r.failed,
+		"runs": []fields{{
+			"id": "run", "status": "failed", "providerInstanceId": "source", "rootNodeId": "node",
+			"completedAt":    r.base.Add(-time.Second),
+			"modelSelection": fields{"instanceId": "source", "model": "gemini-pro"},
+		}},
+		"runtimeRequests": []fields{},
+		"turnItems":       []fields{{"type": "error", "status": "failed", "nodeId": "node", "runId": "run", "failure": failure}},
+	}
+	r.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": r.config()})
+	r.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
+	r.chunk("orchestration.subscribeShell",
+		fields{"kind": "snapshot", "snapshot": fields{"threads": []fields{{"id": "thread", "status": "running"}}}},
+		fields{"kind": "thread.patched", "location": "active", "threadId": "thread", "patch": r.failed, "sequence": 1},
 	)
-	projFor := func(id, runID string, row fields) fields {
-		return fields{
-			"thread": row,
-			"runs": []fields{{
-				"id": runID, "status": "failed", "providerInstanceId": "source", "rootNodeId": "node",
-				"completedAt":    now.Add(-time.Second),
-				"modelSelection": fields{"instanceId": "source", "model": "gemini-pro"},
-			}},
-			"runtimeRequests": []fields{},
-			"turnItems":       []fields{{"type": "error", "status": "failed", "nodeId": "node", "runId": runID, "failure": fields{"class": "usage_limit"}}},
-		}
-	}
-	refreshes := 0
-	getConfigs := 0
+	return r
+}
+
+func (r *recovery) config() fields {
+	cfg := serverConfig(r.providers, fields{})
+	cfg["serverTime"] = r.ctl.now()
+	return cfg
+}
+
+func (r *recovery) push(after time.Duration, geminiUsed, thirdPartyUsed float64, geminiReset *time.Time) {
+	r.Helper()
+	r.providers[0] = antigravityProvider("source", r.base.Add(after), geminiUsed, thirdPartyUsed, geminiReset)
+	r.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": r.providers}})
+}
+
+func (r *recovery) next() fields {
+	r.Helper()
 	for {
-		req := p.read()
-		if req["_tag"] == "Ack" {
-			continue
-		}
-		switch req["tag"] {
-		case "orchestration.getThreadProjection":
-			if req["payload"].(fields)["threadId"] == "thread1" {
-				p.reply(req, projFor("thread1", "run1", failed1))
-			} else {
-				p.reply(req, projFor("thread2", "run2", failed2))
-			}
-		case "orchestration.getThreadFamily":
-			if req["payload"].(fields)["threadId"] == "thread1" {
-				p.reply(req, fields{"threads": []fields{failed1}})
-			} else {
-				p.reply(req, fields{"threads": []fields{failed2}})
-			}
-		case "server.refreshProviders":
-			payload := req["payload"].(fields)
-			if payload["instanceId"] != "source" || payload["fresh"] != true || payload["limitsOnly"] != true {
-				t.Fatal(payload)
-			}
-			refreshes++
-			p.reply(req, fields{"providers": []fields{}})
-			switch refreshes {
-			case 1:
-				providers[0] = provider("source", "antigravity", "gemini-pro", now, 10)
-				p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
-			case 2:
-			case 3:
-				providers[0] = provider("source", "antigravity", "gemini-pro", now.Add(time.Second), 100)
-				p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
-			default:
-				t.Fatalf("unexpected refresh count %d", refreshes)
-			}
-		case "server.getConfig":
-			getConfigs++
-			p.reply(req, serverConfig(providers, fields{}))
-			switch getConfigs {
-			case 1:
-				gate.waitFor(t, 2)
-				p.chunk("orchestration.subscribeShell", fields{"kind": "thread.patched", "location": "active", "threadId": "thread2", "patch": failed2, "sequence": 2})
-			case 2:
-				time.Sleep(5 * time.Millisecond)
-				gate.release()
-			}
-		case "orchestration.dispatchCommand":
-			cmd := req["payload"].(fields)
-			p.reply(req, fields{})
-			if refreshes != 3 {
-				t.Fatalf("dispatched after %d refreshes, want 3", refreshes)
-			}
-			if cmd["modelSelection"].(fields)["instanceId"] != "target" {
-				t.Fatal(cmd)
-			}
-			if cmd["threadId"] == "thread1" {
-				stop()
-				return
-			}
-		default:
-			t.Fatal(req)
+		if req := r.read(); req["_tag"] != "Ack" {
+			return req
 		}
 	}
 }
 
-func TestConfirmDelayedRetrySkipsTransientRateLimit(t *testing.T) {
-	gate := newWaitGate()
-	p, ctl, stop := startWith(t, filepath.Join(t.TempDir(), "state"), func(ctl *Controller) {
-		ctl.wait = gate.wait
-	})
-	now := time.Now().UTC()
-	providers := []fields{
-		provider("source", "antigravity", "gemini-pro", now.Add(-time.Minute), 10),
-		provider("target", "antigravity", "gemini-pro", now, 50),
+func (r *recovery) serve(req fields) bool {
+	r.Helper()
+	switch req["tag"] {
+	case "orchestration.getThreadProjection":
+		r.reply(req, r.projection)
+	case "orchestration.getThreadFamily":
+		r.reply(req, fields{"threads": []fields{r.failed}})
+	case "server.getConfig":
+		r.configReads++
+		r.reply(req, r.config())
+	default:
+		return false
 	}
-	p.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": serverConfig(providers, fields{})})
-	p.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
-	failed := fields{"id": "thread", "providerInstanceId": "source", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "run"}
-	p.chunk("orchestration.subscribeShell",
-		fields{"kind": "snapshot", "snapshot": fields{"threads": []fields{{"id": "thread", "status": "running"}}}},
-		fields{"kind": "thread.patched", "location": "active", "threadId": "thread", "patch": failed, "sequence": 1},
-	)
-	proj := fields{
-		"thread": failed,
-		"runs": []fields{{
-			"id": "run", "status": "failed", "providerInstanceId": "source", "rootNodeId": "node",
-			"completedAt":    now.Add(-time.Second),
-			"modelSelection": fields{"instanceId": "source", "model": "gemini-pro"},
-		}},
-		"runtimeRequests": []fields{},
-		"turnItems":       []fields{{"type": "error", "status": "failed", "nodeId": "node", "runId": "run", "failure": fields{"class": "usage_limit"}}},
-	}
-	refreshes := 0
-	for refreshes < 2 {
-		req := p.read()
-		if req["_tag"] == "Ack" {
-			continue
-		}
-		switch req["tag"] {
-		case "orchestration.getThreadProjection":
-			p.reply(req, proj)
-		case "orchestration.getThreadFamily":
-			p.reply(req, fields{"threads": []fields{failed}})
-		case "server.refreshProviders":
-			payload := req["payload"].(fields)
-			if payload["instanceId"] != "source" || payload["fresh"] != true || payload["limitsOnly"] != true {
-				t.Fatal(payload)
-			}
-			refreshes++
-			p.reply(req, fields{"providers": []fields{}})
-			providers[0] = provider("source", "antigravity", "gemini-pro", now.Add(time.Duration(refreshes-1)*time.Second), 10)
-			p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
-			if refreshes == 1 {
-				gate.waitFor(t, 2)
-				gate.release()
-			}
-		case "server.getConfig":
-			p.reply(req, serverConfig(providers, fields{}))
-		default:
-			t.Fatal(req)
-		}
-	}
-	waitDecision(t, ctl, "transient_rate_limit_skipped")
-	p.send(fields{"_tag": "Ping"})
+	return true
+}
+
+func (r *recovery) await(tag string) fields {
+	r.Helper()
 	for {
-		req := p.read()
-		if req["_tag"] == "Ack" {
+		req := r.next()
+		if req["tag"] == tag {
+			return req["payload"].(fields)
+		}
+		if !r.serve(req) {
+			r.Fatal(req)
+		}
+	}
+}
+
+func (r *recovery) expectRefresh() {
+	r.Helper()
+	for {
+		req := r.next()
+		if r.serve(req) {
 			continue
 		}
-		if req["_tag"] == "Pong" {
-			stop()
-			return
+		payload, _ := req["payload"].(fields)
+		if req["tag"] != "server.refreshProviders" || payload["instanceId"] != "source" || payload["fresh"] != true || payload["limitsOnly"] != true {
+			r.Fatal(req)
 		}
-		if req["tag"] == "server.getConfig" {
-			p.reply(req, serverConfig(providers, fields{}))
-			continue
+		r.reply(req, fields{"providers": []fields{}})
+		return
+	}
+}
+
+func (r *recovery) expectSwitch() {
+	r.Helper()
+	cmd := r.await("orchestration.dispatchCommand")
+	if cmd["threadId"] != "thread" || cmd["modelSelection"].(fields)["instanceId"] != "target" {
+		r.Fatal(cmd)
+	}
+}
+
+func (r *recovery) readConfigs(n int) {
+	r.Helper()
+	for r.configReads < n {
+		if req := r.next(); !r.serve(req) {
+			r.Fatal(req)
 		}
+	}
+}
+
+func (r *recovery) quiet() {
+	r.Helper()
+	r.send(fields{"_tag": "Ping"})
+	if req := r.next(); req["_tag"] != "Pong" {
+		r.Fatal(req)
+	}
+}
+
+func (r *recovery) skipTransient() {
+	r.Helper()
+	r.expectRefresh()
+	r.push(0, 10, 12.3, nil)
+	r.gate.waitFor(r.T, 2)
+	r.gate.release()
+	r.expectRefresh()
+	r.push(time.Second, 10, 12.4, nil)
+	r.readConfigs(2)
+	waitDecision(r.T, r.ctl, "transient_rate_limit_skipped")
+}
+
+func TestConfirmDelayedRetryRefreshesAndSwitches(t *testing.T) {
+	r := startRecovery(t, nil, nil)
+	req := r.next()
+	if req["tag"] != "orchestration.getThreadProjection" {
 		t.Fatal(req)
+	}
+	r.push(0, 10, 12.3, nil)
+	r.serve(req)
+	r.expectRefresh()
+	r.readConfigs(1)
+	r.gate.waitFor(t, 2)
+	r.gate.release()
+	r.expectRefresh()
+	r.push(time.Second, 100, 12.3, nil)
+	r.expectSwitch()
+}
+
+func TestConfirmDelayedRetrySkipsTransientRateLimit(t *testing.T) {
+	r := startRecovery(t, nil, nil)
+	r.skipTransient()
+	r.quiet()
+}
+
+func TestConfirmDelayedRetryIgnoresOtherReadings(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		duringWait fields
+	}{
+		{"prior refresh finishes before the forced probe", nil},
+		{"older exhaustion returns during the wait", provider("source", "codex", "gpt", time.Time{}, 100)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				prior := &refreshState{fresh: true, stopWait: func() {}}
+				ctl := New(config.Config{}, nil)
+				s := session{watcher: &watcher{Controller: ctl}, updated: make(chan struct{}), refreshes: map[string]*refreshState{"source": prior}}
+				now := time.Now()
+				publish := func(kind string, source fields) {
+					cfg := serverConfig([]fields{source}, fields{})
+					if err := s.configItem(encoded(fields{"type": kind, "config": cfg, "payload": cfg})); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+				}
+				publish("snapshot", provider("source", "codex", "gpt", now.Add(-time.Minute), 10))
+				snap, _ := s.current()
+				var confirmed, skipped bool
+				done := make(chan struct{})
+				go func() {
+					confirmed, skipped = s.confirm(t.Context(), snap.Accounts["source"], "gpt", now, nil)
+					close(done)
+				}()
+				publish("providerStatuses", provider("source", "codex", "gpt", now.Add(2*time.Second), 10))
+				if tc.duringWait != nil {
+					tc.duringWait["usageLimits"].(fields)["checkedAt"] = now.Add(time.Second)
+					publish("providerStatuses", tc.duringWait)
+				}
+				time.Sleep(poolInterval)
+				synctest.Wait()
+				if prior.next == nil {
+					t.Fatal("no forced probe queued after the wait")
+				}
+				publish("providerStatuses", provider("source", "codex", "gpt", now.Add(3*time.Second), 10))
+				select {
+				case <-done:
+					t.Fatalf("decided before the forced probe finished: confirmed %v, skipped %v", confirmed, skipped)
+				default:
+				}
+				close(prior.next)
+				<-done
+				if confirmed || !skipped {
+					t.Fatalf("confirmed %v, skipped %v, want a skip", confirmed, skipped)
+				}
+			})
+		})
 	}
 }
 
 func TestLateExhaustionReevaluatesAfterTransientSkip(t *testing.T) {
-	gate := newWaitGate()
-	p, ctl, stop := startWith(t, filepath.Join(t.TempDir(), "state"), func(ctl *Controller) {
-		ctl.wait = gate.wait
+	reset := time.Now().UTC().Add(time.Hour)
+	t.Run("same_connection", func(t *testing.T) {
+		r := startRecovery(t, &reset, nil)
+		r.skipTransient()
+		r.quiet()
+		r.push(2*time.Second, 50, 12.5, nil)
+		r.quiet()
+		r.push(3*time.Second, 100, 12.6, &reset)
+		r.expectRefresh()
+		r.push(4*time.Second, 100, 12.7, &reset)
+		r.expectSwitch()
 	})
-	now := time.Now().UTC()
-	reset := now.Add(time.Hour)
-	providers := []fields{
-		antigravityProvider("source", now.Add(-time.Minute), 10, 12.3, nil),
-		antigravityProvider("target", now, 50, 20, nil),
-	}
-	p.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": serverConfig(providers, fields{})})
-	p.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
-	failed := fields{"id": "thread", "providerInstanceId": "source", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "run"}
-	p.chunk("orchestration.subscribeShell",
-		fields{"kind": "snapshot", "snapshot": fields{"threads": []fields{{"id": "thread", "status": "running"}}}},
-		fields{"kind": "thread.patched", "location": "active", "threadId": "thread", "patch": failed, "sequence": 1},
-	)
-	proj := fields{
-		"thread": failed,
-		"runs": []fields{{
-			"id": "run", "status": "failed", "providerInstanceId": "source", "rootNodeId": "node",
-			"completedAt":    now.Add(-time.Second),
-			"modelSelection": fields{"instanceId": "source", "model": "gemini-pro"},
-		}},
-		"runtimeRequests": []fields{},
-		"turnItems":       []fields{{"type": "error", "status": "failed", "nodeId": "node", "runId": "run", "failure": fields{"class": "usage_limit", "resetAt": reset}}},
-	}
-	refreshes := 0
-	for refreshes < 2 {
-		req := p.read()
-		if req["_tag"] == "Ack" {
-			continue
-		}
-		switch req["tag"] {
-		case "orchestration.getThreadProjection":
-			p.reply(req, proj)
-		case "orchestration.getThreadFamily":
-			p.reply(req, fields{"threads": []fields{failed}})
-		case "server.refreshProviders":
-			refreshes++
-			p.reply(req, fields{"providers": []fields{}})
-			providers[0] = antigravityProvider("source", now.Add(time.Duration(refreshes-1)*time.Second), 10, 12.3+0.1*float64(refreshes-1), nil)
-			p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
-			if refreshes == 1 {
-				gate.waitFor(t, 2)
-				gate.release()
+	t.Run("reconnect", func(t *testing.T) {
+		r := startRecovery(t, &reset, nil)
+		r.skipTransient()
+		r.quiet()
+		_ = r.Close()
+		connected := make(chan struct{})
+		go func() {
+			for {
+				select {
+				case <-connected:
+					return
+				case <-time.After(time.Millisecond):
+					r.gate.release()
+				}
 			}
-		case "server.getConfig":
-			p.reply(req, serverConfig(providers, fields{}))
-		default:
-			t.Fatal(req)
-		}
-	}
-	waitDecision(t, ctl, "transient_rate_limit_skipped")
-	drain := func() {
-		p.send(fields{"_tag": "Ping"})
-		for {
-			req := p.read()
-			if req["_tag"] == "Ack" {
-				continue
-			}
-			if req["_tag"] == "Pong" {
-				return
-			}
-			if req["tag"] == "server.getConfig" {
-				p.reply(req, serverConfig(providers, fields{}))
-				continue
-			}
-			t.Fatal(req)
-		}
-	}
-	drain()
-
-	providers[0] = antigravityProvider("source", now.Add(2*time.Second), 50, 12.5, nil)
-	p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
-	drain()
-
-	providers[0] = antigravityProvider("source", now.Add(3*time.Second), 100, 12.6, &reset)
-	p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
-	for {
-		req := p.read()
-		if req["_tag"] == "Ack" {
-			continue
-		}
-		switch req["tag"] {
-		case "orchestration.getThreadProjection":
-			p.reply(req, proj)
-		case "orchestration.getThreadFamily":
-			p.reply(req, fields{"threads": []fields{failed}})
-		case "orchestration.dispatchCommand":
-			cmd := req["payload"].(fields)
-			if cmd["threadId"] != "thread" || cmd["modelSelection"].(fields)["instanceId"] != "target" {
-				t.Fatal(cmd)
-			}
-			p.reply(req, fields{})
-			stop()
-			return
-		default:
-			t.Fatal(req)
-		}
-	}
+		}()
+		r.connect()
+		close(connected)
+		r.providers[0] = antigravityProvider("source", r.base.Add(3*time.Second), 100, 12.6, &reset)
+		r.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": r.config()})
+		r.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
+		r.chunk("orchestration.subscribeShell", fields{"kind": "synchronized", "throughSequence": 1})
+		r.expectRefresh()
+		r.push(4*time.Second, 100, 12.7, &reset)
+		r.expectSwitch()
+	})
 }
 
 func TestLateExhaustionIgnoresMismatchedAndElapsedReset(t *testing.T) {
 	t.Run("mismatched_reset", func(t *testing.T) {
-		gate := newWaitGate()
-		p, ctl, stop := startWith(t, filepath.Join(t.TempDir(), "state"), func(ctl *Controller) {
-			ctl.wait = gate.wait
-		})
-		now := time.Now().UTC()
-		reset := now.Add(time.Hour)
-		mismatch := now.Add(5 * time.Hour)
-		providers := []fields{
-			antigravityProvider("source", now.Add(-time.Minute), 10, 12.3, nil),
-			antigravityProvider("target", now, 50, 20, nil),
-		}
-		p.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": serverConfig(providers, fields{})})
-		p.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
-		failed := fields{"id": "thread", "providerInstanceId": "source", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "run"}
-		p.chunk("orchestration.subscribeShell",
-			fields{"kind": "snapshot", "snapshot": fields{"threads": []fields{{"id": "thread", "status": "running"}}}},
-			fields{"kind": "thread.patched", "location": "active", "threadId": "thread", "patch": failed, "sequence": 1},
-		)
-		proj := fields{
-			"thread": failed,
-			"runs": []fields{{
-				"id": "run", "status": "failed", "providerInstanceId": "source", "rootNodeId": "node",
-				"completedAt":    now.Add(-time.Second),
-				"modelSelection": fields{"instanceId": "source", "model": "gemini-pro"},
-			}},
-			"runtimeRequests": []fields{},
-			"turnItems":       []fields{{"type": "error", "status": "failed", "nodeId": "node", "runId": "run", "failure": fields{"class": "usage_limit", "resetAt": reset}}},
-		}
-		refreshes := 0
-		for refreshes < 2 {
-			req := p.read()
-			if req["_tag"] == "Ack" {
-				continue
-			}
-			switch req["tag"] {
-			case "orchestration.getThreadProjection":
-				p.reply(req, proj)
-			case "orchestration.getThreadFamily":
-				p.reply(req, fields{"threads": []fields{failed}})
-			case "server.refreshProviders":
-				refreshes++
-				p.reply(req, fields{"providers": []fields{}})
-				providers[0] = antigravityProvider("source", now.Add(time.Duration(refreshes-1)*time.Second), 10, 12.3, nil)
-				p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
-				if refreshes == 1 {
-					gate.waitFor(t, 2)
-					gate.release()
-				}
-			case "server.getConfig":
-				p.reply(req, serverConfig(providers, fields{}))
-			default:
-				t.Fatal(req)
-			}
-		}
-		waitDecision(t, ctl, "transient_rate_limit_skipped")
-		p.send(fields{"_tag": "Ping"})
-		for {
-			req := p.read()
-			if req["_tag"] == "Ack" {
-				continue
-			}
-			if req["_tag"] == "Pong" {
-				break
-			}
-			if req["tag"] == "server.getConfig" {
-				p.reply(req, serverConfig(providers, fields{}))
-				continue
-			}
-			t.Fatal(req)
-		}
-
-		providers[0] = antigravityProvider("source", now.Add(2*time.Second), 100, 12.3, &mismatch)
-		p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
-		for refreshes < 3 {
-			req := p.read()
-			if req["_tag"] == "Ack" {
-				continue
-			}
-			switch req["tag"] {
-			case "orchestration.getThreadProjection":
-				p.reply(req, proj)
-			case "orchestration.getThreadFamily":
-				p.reply(req, fields{"threads": []fields{failed}})
-			case "server.refreshProviders":
-				refreshes++
-				p.reply(req, fields{"providers": []fields{}})
-				providers[0] = antigravityProvider("source", now.Add(3*time.Second), 100, 12.3, &mismatch)
-				p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
-			case "server.getConfig":
-				p.reply(req, serverConfig(providers, fields{}))
-			default:
-				t.Fatal(req)
-			}
-		}
-		p.send(fields{"_tag": "Ping"})
-		for {
-			req := p.read()
-			if req["_tag"] == "Ack" {
-				continue
-			}
-			if req["_tag"] == "Pong" {
-				stop()
-				return
-			}
-			if req["tag"] == "server.getConfig" {
-				p.reply(req, serverConfig(providers, fields{}))
-				continue
-			}
-			t.Fatal(req)
-		}
+		reset := time.Now().UTC().Add(time.Hour)
+		mismatch := reset.Add(4 * time.Hour)
+		r := startRecovery(t, &reset, nil)
+		r.skipTransient()
+		r.push(2*time.Second, 100, 12.4, &mismatch)
+		r.quiet()
 	})
-
 	t.Run("elapsed_reset", func(t *testing.T) {
-		gate := newWaitGate()
-		base := time.Now().UTC()
-		var clockMu sync.Mutex
-		currentNow := base
-		nowFn := func() time.Time {
-			clockMu.Lock()
-			defer clockMu.Unlock()
-			return currentNow
-		}
-		p, ctl, stop := startWith(t, filepath.Join(t.TempDir(), "state"), func(ctl *Controller) {
-			ctl.wait = gate.wait
-			ctl.now = nowFn
+		var elapsed atomic.Int64
+		reset := time.Now().UTC().Add(time.Hour)
+		future := reset.Add(4 * time.Hour)
+		r := startRecovery(t, &reset, func(ctl *Controller) {
+			ctl.now = func() time.Time { return time.Now().Add(time.Duration(elapsed.Load())) }
 		})
-		reset := base.Add(time.Hour)
-		future := base.Add(5 * time.Hour)
-		providers := []fields{
-			antigravityProvider("source", base.Add(-time.Minute), 10, 12.3, nil),
-			antigravityProvider("target", base, 50, 20, nil),
-		}
-		cfg := serverConfig(providers, fields{})
-		cfg["serverTime"] = base
-		p.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": cfg})
-		p.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
-		failed := fields{"id": "thread", "providerInstanceId": "source", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "run"}
-		p.chunk("orchestration.subscribeShell",
-			fields{"kind": "snapshot", "snapshot": fields{"threads": []fields{{"id": "thread", "status": "running"}}}},
-			fields{"kind": "thread.patched", "location": "active", "threadId": "thread", "patch": failed, "sequence": 1},
-		)
-		proj := fields{
-			"thread": failed,
-			"runs": []fields{{
-				"id": "run", "status": "failed", "providerInstanceId": "source", "rootNodeId": "node",
-				"completedAt":    base.Add(-time.Second),
-				"modelSelection": fields{"instanceId": "source", "model": "gemini-pro"},
-			}},
-			"runtimeRequests": []fields{},
-			"turnItems":       []fields{{"type": "error", "status": "failed", "nodeId": "node", "runId": "run", "failure": fields{"class": "usage_limit", "resetAt": reset}}},
-		}
-		refreshes := 0
-		for refreshes < 2 {
-			req := p.read()
-			if req["_tag"] == "Ack" {
-				continue
-			}
-			switch req["tag"] {
-			case "orchestration.getThreadProjection":
-				p.reply(req, proj)
-			case "orchestration.getThreadFamily":
-				p.reply(req, fields{"threads": []fields{failed}})
-			case "server.refreshProviders":
-				refreshes++
-				p.reply(req, fields{"providers": []fields{}})
-				providers[0] = antigravityProvider("source", base.Add(time.Duration(refreshes-1)*time.Second), 10, 12.3, nil)
-				p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
-				if refreshes == 1 {
-					gate.waitFor(t, 2)
-					gate.release()
-				}
-			case "server.getConfig":
-				cfg = serverConfig(providers, fields{})
-				cfg["serverTime"] = nowFn()
-				p.reply(req, cfg)
-			default:
-				t.Fatal(req)
-			}
-		}
-		waitDecision(t, ctl, "transient_rate_limit_skipped")
-		p.send(fields{"_tag": "Ping"})
-		for {
-			req := p.read()
-			if req["_tag"] == "Ack" {
-				continue
-			}
-			if req["_tag"] == "Pong" {
-				break
-			}
-			if req["tag"] == "server.getConfig" {
-				cfg = serverConfig(providers, fields{})
-				cfg["serverTime"] = nowFn()
-				p.reply(req, cfg)
-				continue
-			}
-			t.Fatal(req)
-		}
-
-		later := base.Add(2 * time.Hour)
-		clockMu.Lock()
-		currentNow = later
-		clockMu.Unlock()
-		providers[0] = antigravityProvider("source", later, 100, 12.3, &future)
-		providers[1] = antigravityProvider("target", later, 50, 20, nil)
-		p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
-		gotFamily := false
-		for !gotFamily {
-			req := p.read()
-			if req["_tag"] == "Ack" {
-				continue
-			}
-			switch req["tag"] {
-			case "orchestration.getThreadProjection":
-				p.reply(req, proj)
-			case "orchestration.getThreadFamily":
-				p.reply(req, fields{"threads": []fields{failed}})
-				gotFamily = true
-			default:
-				t.Fatal(req)
-			}
-		}
-		p.send(fields{"_tag": "Ping"})
-		for {
-			req := p.read()
-			if req["_tag"] == "Ack" {
-				continue
-			}
-			if req["_tag"] == "Pong" {
-				stop()
-				return
-			}
-			t.Fatal(req)
-		}
+		r.skipTransient()
+		elapsed.Store(int64(2 * time.Hour))
+		r.push(2*time.Hour, 100, 12.4, &future)
+		r.quiet()
 	})
+}
+
+func TestSkippedFailureWakesOnlyOnItsOwnExhaustion(t *testing.T) {
+	now := time.Now().UTC()
+	reset, other, elapsed := now.Add(time.Hour), now.Add(5*time.Hour), now.Add(-time.Millisecond)
+	window := func(id string, used int, resetsAt time.Time) fields {
+		return fields{"id": id, "kind": "weekly", "usedPercent": used, "resetsAt": resetsAt}
+	}
+	for _, tc := range []struct {
+		name          string
+		reset         *time.Time
+		runID, email  string
+		checked       time.Time
+		windows       []fields
+		wake, forgets bool
+	}{
+		{"exhausted while its job winds down", &reset, "run", "source@example.org", now, []fields{window("primary", 100, reset)}, true, true},
+		{"dropped window leaves an exhausted one governing", nil, "run", "source@example.org", now, []fields{window("individual", 100, reset)}, true, true},
+		{"exhausted window does not govern", nil, "run", "source@example.org", now, []fields{window("primary", 10, reset), window("individual", 100, reset)}, false, false},
+		{"mismatched reset", &reset, "run", "source@example.org", now, []fields{window("primary", 100, other)}, false, false},
+		{"different account", nil, "run", "other@example.org", now, []fields{window("primary", 100, reset)}, false, false},
+		{"reading predates the failure", nil, "run", "source@example.org", now.Add(-time.Minute), []fields{window("primary", 100, reset)}, false, false},
+		{"elapsed reset", &elapsed, "run", "source@example.org", now, []fields{window("primary", 100, other)}, false, true},
+		{"newer run", &reset, "run2", "source@example.org", now, []fields{window("primary", 100, reset)}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := provider("source", "codex", "gpt", tc.checked, 0)
+			source["auth"].(fields)["email"] = tc.email
+			source["usageLimits"].(fields)["windows"] = tc.windows
+			var cfg quota.ServerConfig
+			if err := json.Unmarshal(encoded(serverConfig([]fields{source}, fields{})), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			winding := &job{}
+			s := session{
+				watcher: &watcher{
+					rows:    map[string]row{"thread": {thread: thread{ID: "thread", Status: "failed", LastErrorClass: "usage_limit", LatestRunID: tc.runID}}},
+					pending: map[string]bool{},
+					skipped: map[string]skippedFailure{"thread": {runID: "run", instanceID: "source", accountKey: "codex:source@example.org", model: "gpt", completed: now.Add(-time.Second), reset: tc.reset}},
+				},
+				jobs:  map[string]*job{"thread": winding},
+				ready: true,
+			}
+			s.wakeSkipped(quota.Discover(config.Host{}, cfg, now))
+			if winding.dirty != tc.wake || (len(s.skipped) == 0) != tc.forgets {
+				t.Fatalf("wake %v, forgets %v, want %v, %v", winding.dirty, len(s.skipped) == 0, tc.wake, tc.forgets)
+			}
+		})
+	}
 }
 
 func TestPreExistingExhaustionStillProbesBeforeConfirm(t *testing.T) {

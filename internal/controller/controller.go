@@ -55,7 +55,7 @@ func (c *Controller) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, host := range c.config.Hosts {
 		wg.Go(func() {
-			w := watcher{Controller: c, Host: host, pending: map[string]bool{}, baseline: map[string]string{}}
+			w := watcher{Controller: c, Host: host, pending: map[string]bool{}, baseline: map[string]string{}, skipped: map[string]skippedFailure{}}
 			w.watch(ctx)
 		})
 	}
@@ -79,6 +79,7 @@ type watcher struct {
 	roots       map[string]string
 	pending     map[string]bool
 	baseline    map[string]string
+	skipped     map[string]skippedFailure
 }
 
 type job struct {
@@ -108,7 +109,6 @@ type session struct {
 	offset            atomic.Int64
 	updated           chan struct{}
 	refreshes         map[string]*refreshState
-	blocked           map[string]map[string]time.Time
 	refreshDenied     bool
 	ready             bool
 
@@ -127,7 +127,7 @@ func (w *watcher) watch(ctx context.Context) {
 			w.change(w.Name, func(h *hostHealth) { h.Denied = nil })
 			connCtx, cancel := context.WithCancel(ctx)
 
-			s := session{watcher: w, Client: client, ctx: connCtx, generation: w.generation, jobs: map[string]*job{}, steering: make(chan struct{}, 1), updated: make(chan struct{}), refreshes: map[string]*refreshState{}, blocked: map[string]map[string]time.Time{}}
+			s := session{watcher: w, Client: client, ctx: connCtx, generation: w.generation, jobs: map[string]*job{}, steering: make(chan struct{}, 1), updated: make(chan struct{}), refreshes: map[string]*refreshState{}}
 			stop := context.AfterFunc(connCtx, client.Close)
 			err = s.subscribe()
 			cancel()
@@ -359,6 +359,7 @@ func (s *session) start() {
 		return
 	}
 	s.ready = true
+	s.wakeSkipped(quota.Discover(s.Host, s.server, s.serverNow()))
 	recovery := s.journal.Threads(s.environment)
 	for _, id := range recovery {
 		delete(s.baseline, id)

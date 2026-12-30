@@ -57,53 +57,37 @@ func (s *session) configItem(raw json.RawMessage) error {
 	return nil
 }
 
-func blockedWindows(a quota.Account, now time.Time) map[string]time.Time {
-	if a.Reason != "" || now.Sub(a.UsageLimits.CheckedAt) > quota.MaxAge {
-		return nil
-	}
-	var out map[string]time.Time
-	for _, w := range a.UsageLimits.Windows {
-		if w.ID != "" && w.UsedPercent != nil && *w.UsedPercent >= 100 && (w.ResetsAt.IsZero() || w.ResetsAt.After(now)) {
-			if out == nil {
-				out = map[string]time.Time{}
-			}
-			out[w.ID] = w.ResetsAt
-		}
-	}
-	return out
-}
-
 func (s *session) publish() {
 	close(s.updated)
 	s.updated = make(chan struct{})
 	snap := quota.Discover(s.Host, s.server, s.serverNow())
 	s.report(snap)
-	nextBlocked := map[string]map[string]time.Time{}
-	var newlyBlocked map[string]bool
-	for id, a := range snap.Accounts {
-		windows := blockedWindows(a, snap.Now)
-		if len(windows) == 0 {
+	if s.ready {
+		s.wakeSkipped(snap)
+	}
+}
+
+type skippedFailure struct {
+	runID, instanceID, accountKey, model string
+	metered                              bool
+	completed                            time.Time
+	reset                                *time.Time
+}
+
+func (s *session) wakeSkipped(snap quota.Snapshot) {
+	for id, f := range s.skipped {
+		r, ok := s.rows[id]
+		if !ok || r.LatestRunID != f.runID || f.reset != nil && !f.reset.After(snap.Now) {
+			delete(s.skipped, id)
 			continue
 		}
-		nextBlocked[id] = windows
-		prev := s.blocked[id]
-		for wid, resetsAt := range windows {
-			if prevReset, ok := prev[wid]; !ok || !prevReset.Equal(resetsAt) {
-				if newlyBlocked == nil {
-					newlyBlocked = map[string]bool{}
-				}
-				newlyBlocked[id] = true
-				break
-			}
+		a := snap.Accounts[f.instanceID]
+		if !r.eligible(snap.Now) || a.Key != f.accountKey || a.Metered != f.metered || a.UsageLimits.CheckedAt.Before(f.completed) {
+			continue
 		}
-	}
-	s.blocked = nextBlocked
-	if !s.ready || len(newlyBlocked) == 0 {
-		return
-	}
-	for tid, r := range s.rows {
-		if newlyBlocked[r.ProviderInstanceID] && s.jobs[tid] == nil && s.baseline[tid] != r.LatestRunID && r.eligible(snap.Now) {
-			s.schedule(tid)
+		if reading := a.Read(f.model, snap.Now); reading.Exhausted && matchingReset(reading, f.reset, snap.Now) {
+			delete(s.skipped, id)
+			s.schedule(id)
 		}
 	}
 }
@@ -138,64 +122,61 @@ func canRefresh(a quota.Account) bool {
 }
 
 type refreshState struct {
-	fresh        bool
-	pendingFresh bool
-	cancelWait   context.CancelFunc
+	fresh      bool
+	done, next chan struct{}
+	stopWait   context.CancelFunc
 }
 
-func (s *session) refresh(id string, fresh, force bool) {
+func (s *session) refresh(id string, fresh, force bool) <-chan struct{} {
 	s.mu.Lock()
-	if s.refreshDenied {
-		s.mu.Unlock()
+	defer s.mu.Unlock()
+	st := s.refreshes[id]
+	if st == nil {
+		done := make(chan struct{})
+		s.startRefresh(id, fresh, done)
+		return done
+	}
+	if !force && (!fresh || st.fresh) {
+		return st.done
+	}
+	if st.next == nil {
+		st.next = make(chan struct{})
+		st.stopWait()
+	}
+	return st.next
+}
+
+func (s *session) startRefresh(id string, fresh bool, done chan struct{}) {
+	if s.refreshDenied || s.ctx.Err() != nil {
+		close(done)
 		return
 	}
-	if st := s.refreshes[id]; st != nil {
-		if force {
-			st.pendingFresh = true
-			if st.cancelWait != nil {
-				st.cancelWait()
-			}
-		} else if fresh && !st.fresh {
-			st.pendingFresh = true
-		}
-		s.mu.Unlock()
-		return
-	}
-	st := &refreshState{fresh: fresh}
+	waitCtx, stopWait := context.WithCancel(s.ctx)
+	st := &refreshState{fresh: fresh, done: done, stopWait: stopWait}
 	s.refreshes[id] = st
-	before := quota.Discover(s.Host, s.server, s.serverNow())
+	previous := quota.Discover(s.Host, s.server, s.serverNow()).Accounts[id]
 	var updates <-chan struct{} = s.updated
-	s.mu.Unlock()
 	s.workers.Go(func() {
 		defer func() {
+			stopWait()
 			s.mu.Lock()
-			st.cancelWait = nil
-			rerun := st.pendingFresh
+			defer s.mu.Unlock()
 			delete(s.refreshes, id)
-			s.mu.Unlock()
-			if rerun && s.ctx.Err() == nil {
-				s.refresh(id, true, false)
+			if st.next != nil {
+				s.startRefresh(id, true, st.next)
 			}
 		}()
-		previous := before.Accounts[id]
 		err := s.Call(s.ctx, "server.refreshProviders", map[string]any{"limitsOnly": true, "instanceId": id, "fresh": fresh}, nil)
 		if errors.Is(err, t3.ErrAuthBlocked) {
 			s.deny("refresh")
-			return
 		}
+		if err == nil && fresh {
+			s.reconcileConfig(s.ctx)
+		}
+		close(done)
 		if err != nil || !fresh {
 			return
 		}
-		s.reconcileConfig(s.ctx)
-		waitCtx, cancelWait := context.WithCancel(s.ctx)
-		defer cancelWait()
-		s.mu.Lock()
-		if st.pendingFresh {
-			s.mu.Unlock()
-			return
-		}
-		st.cancelWait = cancelWait
-		s.mu.Unlock()
 		timer := time.NewTimer(time.Minute)
 		defer timer.Stop()
 		for {
@@ -231,76 +212,61 @@ func matchingReset(r quota.Reading, reset *time.Time, now time.Time) bool {
 	return false
 }
 
-func (s *session) confirm(ctx context.Context, source quota.Account, model string, completed time.Time, reset *time.Time) bool {
-	snap, updates := s.current()
-	a := snap.Accounts[source.InstanceID]
-	if a.Key != source.Key || a.Metered != source.Metered {
-		return false
-	}
-	if reset != nil && !reset.After(snap.Now) {
-		return false
-	}
-	if r := a.Read(model, snap.Now); r.Exhausted && !a.UsageLimits.CheckedAt.Before(completed) && matchingReset(r, reset, snap.Now) {
-		return true
-	}
+func (s *session) confirm(ctx context.Context, source quota.Account, model string, completed time.Time, reset *time.Time) (confirmed, skipped bool) {
 	deadline := time.NewTimer(time.Minute)
 	defer deadline.Stop()
+	snap, updates := s.current()
 	before := source.Read(model, snap.Now)
 	s.refresh(source.InstanceID, true, false)
-	delayed := false
-	var retryAfter time.Time
+	delayed, retryReady := false, false
+	var seen time.Time
+	var retryDone <-chan struct{}
 	for ctx.Err() == nil {
 		a := snap.Accounts[source.InstanceID]
-		if a.Key != source.Key || a.Metered != source.Metered {
-			return false
-		}
-		if reset != nil && !reset.After(snap.Now) {
-			return false
+		if a.Key != source.Key || a.Metered != source.Metered || reset != nil && !reset.After(snap.Now) {
+			return false, false
 		}
 		r := a.Read(model, snap.Now)
 		checked := a.UsageLimits.CheckedAt
 		newer := checked.After(source.UsageLimits.CheckedAt) && !checked.Before(completed)
-		transition := r.Exhausted && (!before.Exhausted || a.Driver == "muse") && !checked.Before(completed) && !checked.Before(source.UsageLimits.CheckedAt)
-		unrelated := !reflect.DeepEqual(a.UsageLimits.Windows, source.UsageLimits.Windows) && reflect.DeepEqual(before.Blocked, r.Blocked)
-		if r.Exhausted && matchingReset(r, reset, snap.Now) && (transition || newer && !unrelated) {
-			return true
+		transition := (!before.Exhausted || a.Driver == "muse") && !checked.Before(completed) && !checked.Before(source.UsageLimits.CheckedAt)
+		unrelated := source.UsageLimits.CheckedAt.Before(completed) && !reflect.DeepEqual(a.UsageLimits.Windows, source.UsageLimits.Windows) && reflect.DeepEqual(before.Blocked, r.Blocked)
+		current := transition || newer && !unrelated
+		if delayed {
+			current = checked.After(seen)
 		}
-		if newer && (r.Available || r.Elapsed) && (!delayed || checked.After(retryAfter)) {
-			if delayed {
-				s.record(s.Name, "transient_rate_limit_skipped")
-				return false
-			}
-			delayed = true
+		if r.Exhausted && current && matchingReset(r, reset, snap.Now) {
+			return true, false
+		}
+		if !delayed && newer && (r.Available || r.Elapsed) {
+			delayed, seen = true, checked
 			if !s.wait(ctx, poolInterval) {
-				return false
+				return false, false
 			}
 			snap, updates = s.current()
-			a = snap.Accounts[source.InstanceID]
-			if a.Key != source.Key || a.Metered != source.Metered {
-				return false
-			}
-			if reset != nil && !reset.After(snap.Now) {
-				return false
-			}
-			if r = a.Read(model, snap.Now); r.Exhausted && !a.UsageLimits.CheckedAt.Before(completed) && matchingReset(r, reset, snap.Now) {
-				return true
-			}
-			retryAfter = checked
-			if a.UsageLimits.CheckedAt.After(retryAfter) {
-				retryAfter = a.UsageLimits.CheckedAt
-			}
-			s.refresh(source.InstanceID, true, true)
 			continue
+		}
+		if retryReady && checked.After(seen) && (r.Available || r.Elapsed) {
+			s.record(s.Name, "transient_rate_limit_skipped")
+			return false, true
+		}
+		if delayed && !retryReady && retryDone == nil {
+			if checked.After(seen) {
+				seen = checked
+			}
+			retryDone = s.refresh(source.InstanceID, true, true)
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return false, false
 		case <-deadline.C:
 			s.record(s.Name, "quota_unconfirmed")
 			s.workers.Go(func() { s.reconcileConfig(ctx) })
+		case <-retryDone:
+			retryReady, retryDone = true, nil
 		case <-updates:
 		}
 		snap, updates = s.current()
 	}
-	return false
+	return false, false
 }

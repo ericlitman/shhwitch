@@ -107,7 +107,8 @@ type session struct {
 	server            quota.ServerConfig
 	offset            atomic.Int64
 	updated           chan struct{}
-	refreshes         map[string]bool
+	refreshes         map[string]*refreshState
+	blocked           map[string]map[string]time.Time
 	refreshDenied     bool
 	ready             bool
 
@@ -126,7 +127,7 @@ func (w *watcher) watch(ctx context.Context) {
 			w.change(w.Name, func(h *hostHealth) { h.Denied = nil })
 			connCtx, cancel := context.WithCancel(ctx)
 
-			s := session{watcher: w, Client: client, ctx: connCtx, generation: w.generation, jobs: map[string]*job{}, steering: make(chan struct{}, 1), updated: make(chan struct{}), refreshes: map[string]bool{}}
+			s := session{watcher: w, Client: client, ctx: connCtx, generation: w.generation, jobs: map[string]*job{}, steering: make(chan struct{}, 1), updated: make(chan struct{}), refreshes: map[string]*refreshState{}, blocked: map[string]map[string]time.Time{}}
 			stop := context.AfterFunc(connCtx, client.Close)
 			err = s.subscribe()
 			cancel()

@@ -39,7 +39,7 @@ func (s *session) steer() {
 		s.report(snap)
 		for id, a := range snap.Accounts {
 			if canRefresh(a) && !a.Metered && a.Driver != "muse" && snap.Now.Sub(a.UsageLimits.CheckedAt) > quota.MaxAge {
-				s.refresh(id, false)
+				s.refresh(id, false, false)
 			}
 		}
 		if settings {

@@ -60,7 +60,36 @@ func (s *session) configItem(raw json.RawMessage) error {
 func (s *session) publish() {
 	close(s.updated)
 	s.updated = make(chan struct{})
-	s.report(quota.Discover(s.Host, s.server, s.serverNow()))
+	snap := quota.Discover(s.Host, s.server, s.serverNow())
+	s.report(snap)
+	if s.ready {
+		s.wakeSkipped(snap)
+	}
+}
+
+type skippedFailure struct {
+	runID, instanceID, accountKey, model string
+	metered                              bool
+	completed                            time.Time
+	reset                                *time.Time
+}
+
+func (s *session) wakeSkipped(snap quota.Snapshot) {
+	for id, f := range s.skipped {
+		r, ok := s.rows[id]
+		if !ok || r.LatestRunID != f.runID || f.reset != nil && !f.reset.After(snap.Now) {
+			delete(s.skipped, id)
+			continue
+		}
+		a := snap.Accounts[f.instanceID]
+		if !r.eligible(snap.Now) || a.Key != f.accountKey || a.Metered != f.metered || a.UsageLimits.CheckedAt.Before(f.completed) {
+			continue
+		}
+		if reading := a.Read(f.model, snap.Now); reading.Exhausted && matchingReset(reading, f.reset, snap.Now) {
+			delete(s.skipped, id)
+			s.schedule(id)
+		}
+	}
 }
 
 func (s *session) current() (quota.Snapshot, <-chan struct{}) {
@@ -92,45 +121,69 @@ func canRefresh(a quota.Account) bool {
 	return a.Reason == "" || a.Reason == "probe_failed"
 }
 
-func (s *session) refresh(id string, fresh bool) {
+type refreshState struct {
+	fresh      bool
+	previous   quota.Account
+	done, next chan struct{}
+	stopWait   context.CancelFunc
+}
+
+func (s *session) refresh(id string, fresh, force bool) <-chan struct{} {
 	s.mu.Lock()
-	if s.refreshDenied {
-		s.mu.Unlock()
+	defer s.mu.Unlock()
+	st := s.refreshes[id]
+	if st == nil {
+		done := make(chan struct{})
+		s.startRefresh(id, fresh, done)
+		return done
+	}
+	current := quota.Discover(s.Host, s.server, s.serverNow()).Accounts[id]
+	updated := current.Key != st.previous.Key || !reflect.DeepEqual(current.UsageLimits, st.previous.UsageLimits)
+	if !force && (!fresh || st.fresh && !updated) {
+		return st.done
+	}
+	if st.next == nil {
+		st.next = make(chan struct{})
+		st.stopWait()
+	}
+	return st.next
+}
+
+func (s *session) startRefresh(id string, fresh bool, done chan struct{}) {
+	if s.refreshDenied || s.ctx.Err() != nil {
+		close(done)
 		return
 	}
-	if _, running := s.refreshes[id]; running {
-		s.refreshes[id] = s.refreshes[id] || fresh
-		s.mu.Unlock()
-		return
-	}
-	s.refreshes[id] = fresh
-	s.mu.Unlock()
+	waitCtx, stopWait := context.WithCancel(s.ctx)
+	st := &refreshState{fresh: fresh, previous: quota.Discover(s.Host, s.server, s.serverNow()).Accounts[id], done: done, stopWait: stopWait}
+	s.refreshes[id] = st
+	var updates <-chan struct{} = s.updated
 	s.workers.Go(func() {
 		defer func() {
+			stopWait()
 			s.mu.Lock()
-			force := !fresh && s.refreshes[id]
+			defer s.mu.Unlock()
 			delete(s.refreshes, id)
-			s.mu.Unlock()
-			if force && s.ctx.Err() == nil {
-				s.refresh(id, true)
+			if st.next != nil {
+				s.startRefresh(id, true, st.next)
 			}
 		}()
-		before, updates := s.current()
-		previous := before.Accounts[id]
 		err := s.Call(s.ctx, "server.refreshProviders", map[string]any{"limitsOnly": true, "instanceId": id, "fresh": fresh}, nil)
 		if errors.Is(err, t3.ErrAuthBlocked) {
 			s.deny("refresh")
-			return
 		}
+		if err == nil && fresh {
+			s.reconcileConfig(s.ctx)
+		}
+		close(done)
 		if err != nil || !fresh {
 			return
 		}
-		s.reconcileConfig(s.ctx)
 		timer := time.NewTimer(time.Minute)
 		defer timer.Stop()
 		for {
 			select {
-			case <-s.ctx.Done():
+			case <-waitCtx.Done():
 				return
 			case <-timer.C:
 				return
@@ -138,7 +191,7 @@ func (s *session) refresh(id string, fresh bool) {
 				var snap quota.Snapshot
 				snap, updates = s.current()
 				a := snap.Accounts[id]
-				if a.Key != previous.Key || !reflect.DeepEqual(a.UsageLimits, previous.UsageLimits) {
+				if a.Key != st.previous.Key || !reflect.DeepEqual(a.UsageLimits, st.previous.UsageLimits) {
 					return
 				}
 			}
@@ -161,47 +214,61 @@ func matchingReset(r quota.Reading, reset *time.Time, now time.Time) bool {
 	return false
 }
 
-func (s *session) confirm(ctx context.Context, source quota.Account, model string, completed time.Time, reset *time.Time) bool {
+func (s *session) confirm(ctx context.Context, source quota.Account, model string, completed time.Time, reset *time.Time) (confirmed, skipped bool) {
 	deadline := time.NewTimer(time.Minute)
 	defer deadline.Stop()
-	before := source.Read(model, s.serverNow())
 	snap, updates := s.current()
-	s.refresh(source.InstanceID, true)
-	delayed := false
+	before := source.Read(model, snap.Now)
+	s.refresh(source.InstanceID, true, false)
+	delayed, retryReady := false, false
+	var seen time.Time
+	var retryDone <-chan struct{}
 	for ctx.Err() == nil {
 		a := snap.Accounts[source.InstanceID]
-		if a.Key != source.Key || a.Metered != source.Metered {
-			return false
+		if a.Key != source.Key || a.Metered != source.Metered || reset != nil && !reset.After(snap.Now) {
+			return false, false
 		}
 		r := a.Read(model, snap.Now)
 		checked := a.UsageLimits.CheckedAt
 		newer := checked.After(source.UsageLimits.CheckedAt) && !checked.Before(completed)
-		transition := r.Exhausted && (!before.Exhausted || a.Driver == "muse") && !checked.Before(completed) && !checked.Before(source.UsageLimits.CheckedAt)
-		unrelated := !reflect.DeepEqual(a.UsageLimits.Windows, source.UsageLimits.Windows) && reflect.DeepEqual(before.Blocked, r.Blocked)
-		if r.Exhausted && matchingReset(r, reset, snap.Now) && (transition || newer && !unrelated) {
-			return true
+		transition := (!before.Exhausted || a.Driver == "muse") && !checked.Before(completed) && !checked.Before(source.UsageLimits.CheckedAt)
+		unrelated := source.UsageLimits.CheckedAt.Before(completed) && !reflect.DeepEqual(a.UsageLimits.Windows, source.UsageLimits.Windows) && reflect.DeepEqual(before.Blocked, r.Blocked)
+		current := transition || newer && !unrelated
+		if delayed {
+			current = checked.After(seen)
 		}
-		if newer && (r.Available || r.Elapsed) {
-			if delayed {
-				s.record(s.Name, "transient_rate_limit_skipped")
-				return false
-			}
-			delayed = true
+		if r.Exhausted && current && matchingReset(r, reset, snap.Now) {
+			return true, false
+		}
+		if !delayed && newer && (r.Available || r.Elapsed) {
+			delayed, seen = true, checked
 			if !s.wait(ctx, poolInterval) {
-				return false
+				return false, false
 			}
-			s.reconcileConfig(ctx)
-		} else {
-			select {
-			case <-ctx.Done():
-				return false
-			case <-deadline.C:
-				s.record(s.Name, "quota_unconfirmed")
-				s.workers.Go(func() { s.reconcileConfig(ctx) })
-			case <-updates:
+			snap, updates = s.current()
+			continue
+		}
+		if retryReady && checked.After(seen) && (r.Available || r.Elapsed) {
+			s.record(s.Name, "transient_rate_limit_skipped")
+			return false, true
+		}
+		if delayed && !retryReady && retryDone == nil {
+			if checked.After(seen) {
+				seen = checked
 			}
+			retryDone = s.refresh(source.InstanceID, true, true)
+		}
+		select {
+		case <-ctx.Done():
+			return false, false
+		case <-deadline.C:
+			s.record(s.Name, "quota_unconfirmed")
+			s.workers.Go(func() { s.reconcileConfig(ctx) })
+		case <-retryDone:
+			retryReady, retryDone = true, nil
+		case <-updates:
 		}
 		snap, updates = s.current()
 	}
-	return false
+	return false, false
 }

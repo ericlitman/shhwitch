@@ -912,3 +912,185 @@ func TestPreExistingExhaustionStillProbesBeforeConfirm(t *testing.T) {
 		}
 	}
 }
+
+func TestBackgroundWorkEligibility(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name      string
+		subagents int
+		tasks     []fields
+		want      bool
+	}{
+		{"none", 0, nil, true},
+		{"pull request watch monitor", 0, []fields{{"taskId": "pull-request-watch:123", "kind": "monitor"}}, true},
+		{"delegated subagent", 1, []fields{{"taskId": "node:delegated-task:abc", "kind": "subagent", "childThreadId": "child-1"}}, true},
+		{"delegated subagent owed delivery", 0, []fields{{"taskId": "node:delegated-task:abc", "kind": "subagent", "childThreadId": "child-1"}}, true},
+		{"delegated subagent and pull request watch", 1, []fields{{"taskId": "pull-request-watch:123", "kind": "monitor"}, {"taskId": "node:delegated-task:abc", "kind": "subagent", "childThreadId": "child-1"}}, true},
+		{"two distinct delegated subagents without child thread ids", 2, []fields{{"taskId": "node:delegated-task:1", "kind": "subagent"}, {"taskId": "node:delegated-task:2", "kind": "subagent"}}, true},
+		{"provider-native subagent alongside delegated subagent", 2, []fields{{"taskId": "node:delegated-task:abc", "kind": "subagent", "childThreadId": "child-1"}}, false},
+		{"provider-native subagent without background task", 1, nil, false},
+		{"non-delegated subagent task", 1, []fields{{"taskId": "subagent:1", "kind": "subagent"}}, false},
+		{"duplicate delegated taskId cannot over-credit", 2, []fields{{"taskId": "node:delegated-task:abc", "kind": "subagent", "childThreadId": "child-1"}, {"taskId": "node:delegated-task:abc", "kind": "subagent", "childThreadId": "child-2"}}, false},
+		{"duplicate delegated childThreadId cannot over-credit", 2, []fields{{"taskId": "node:delegated-task:1", "kind": "subagent", "childThreadId": "child-1"}, {"taskId": "node:delegated-task:2", "kind": "subagent", "childThreadId": "child-1"}}, false},
+		{"delegated task empty suffix", 1, []fields{{"taskId": "node:delegated-task:", "kind": "subagent"}}, false},
+		{"pull request watch empty suffix", 0, []fields{{"taskId": "pull-request-watch:", "kind": "monitor"}}, false},
+		{"delegated task wrong kind", 0, []fields{{"taskId": "node:delegated-task:abc", "kind": "monitor"}}, false},
+		{"pull request watch wrong kind", 1, []fields{{"taskId": "pull-request-watch:123", "kind": "subagent"}}, false},
+		{"non-exempt shell background task", 0, []fields{{"taskId": "shell:1", "kind": "shell"}}, false},
+		{"delegated subagent with non-exempt background task", 1, []fields{{"taskId": "node:delegated-task:abc", "kind": "subagent"}, {"taskId": "shell:1", "kind": "shell"}}, false},
+		{"pull request watch with provider-native subagent", 1, []fields{{"taskId": "pull-request-watch:123", "kind": "monitor"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var failed, idle thread
+			failedRow := fields{"id": "thread", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "run", "runningSubagentCount": tc.subagents, "pendingBackgroundTasks": tc.tasks}
+			idleRow := fields{"id": "thread", "status": "completed", "latestRunId": "run", "runningSubagentCount": tc.subagents, "pendingBackgroundTasks": tc.tasks}
+			if err := json.Unmarshal(encoded(failedRow), &failed); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(encoded(idleRow), &idle); err != nil {
+				t.Fatal(err)
+			}
+			if got := failed.eligible(now); got != tc.want {
+				t.Errorf("eligible = %v, want %v", got, tc.want)
+			}
+			if got := idle.steerable(now); got != tc.want {
+				t.Errorf("steerable = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	t.Run("malformed background task json", func(t *testing.T) {
+		failed := thread{ID: "thread", Status: "failed", LastErrorClass: "usage_limit", LatestRunID: "run", PendingBackgroundTasks: []json.RawMessage{json.RawMessage("{")}}
+		idle := thread{ID: "thread", Status: "completed", LatestRunID: "run", PendingBackgroundTasks: []json.RawMessage{json.RawMessage("{")}}
+		if failed.eligible(now) {
+			t.Error("eligible = true, want false")
+		}
+		if idle.steerable(now) {
+			t.Error("steerable = true, want false")
+		}
+	})
+	t.Run("changed detects unblock when native subagent finishes", func(t *testing.T) {
+		task := encoded(fields{"taskId": "node:delegated-task:abc", "kind": "subagent", "childThreadId": "child-1"})
+		prev := thread{ID: "thread", Status: "failed", LastErrorClass: "usage_limit", LatestRunID: "run", RunningSubagentCount: 2, PendingBackgroundTasks: []json.RawMessage{task}}
+		next := thread{ID: "thread", Status: "failed", LastErrorClass: "usage_limit", LatestRunID: "run", RunningSubagentCount: 1, PendingBackgroundTasks: []json.RawMessage{task}}
+		if !changed(prev, next, now) {
+			t.Error("changed = false, want true")
+		}
+	})
+}
+
+func TestFailoverWithDelegatedSubagent(t *testing.T) {
+	p, stop := start(t, filepath.Join(t.TempDir(), "state"))
+	now := time.Now().UTC()
+	providers := []fields{provider("source", "antigravity", "gemini-pro", now.Add(-time.Minute), 10), provider("target", "antigravity", "gemini-pro", now, 20)}
+	cfg := serverConfig(providers, fields{})
+	p.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": cfg})
+	p.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
+	parent := fields{
+		"id": "parent", "providerInstanceId": "source", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "run",
+		"runningSubagentCount": 1,
+		"pendingBackgroundTasks": []fields{
+			{"taskId": "node:delegated-task:child-1", "kind": "subagent", "childThreadId": "child-thread-1"},
+			{"taskId": "pull-request-watch:42", "kind": "monitor"},
+		},
+	}
+	blocked := fields{
+		"id": "blocked", "providerInstanceId": "source", "status": "failed", "lastErrorClass": "usage_limit", "latestRunId": "run-blocked",
+		"runningSubagentCount":   2,
+		"pendingBackgroundTasks": []fields{{"taskId": "node:delegated-task:child-2", "kind": "subagent", "childThreadId": "child-thread-2"}},
+	}
+	p.chunk("orchestration.subscribeShell",
+		fields{"kind": "snapshot", "snapshot": fields{"threads": []fields{{"id": "blocked", "status": "running"}, {"id": "parent", "status": "running"}}}},
+		fields{"kind": "thread.patched", "location": "active", "threadId": "blocked", "patch": blocked, "sequence": 1},
+		fields{"kind": "thread.patched", "location": "active", "threadId": "parent", "patch": parent, "sequence": 2},
+	)
+	projection := fields{
+		"thread": parent,
+		"runs": []fields{{
+			"id": "run", "status": "failed", "providerInstanceId": "source", "rootNodeId": "node",
+			"completedAt": now.Add(-time.Second), "modelSelection": fields{"instanceId": "source", "model": "default"},
+		}},
+		"runtimeRequests": []fields{},
+		"turnItems":       []fields{{"type": "error", "status": "failed", "nodeId": "node", "runId": "run", "failure": fields{"class": "usage_limit"}}},
+	}
+	refreshed := false
+	for {
+		req := p.read()
+		if req["_tag"] == "Ack" {
+			continue
+		}
+		switch req["tag"] {
+		case "orchestration.getThreadProjection":
+			if req["payload"].(fields)["threadId"] != "parent" {
+				t.Fatal(req)
+			}
+			p.reply(req, projection)
+		case "orchestration.getThreadFamily":
+			if req["payload"].(fields)["threadId"] != "parent" {
+				t.Fatal(req)
+			}
+			p.reply(req, fields{"threads": []fields{parent}})
+		case "server.refreshProviders":
+			refreshed = true
+			providers[0] = provider("source", "antigravity", "gemini-pro", now, 100)
+			p.chunk("subscribeServerConfig", fields{"type": "providerStatuses", "payload": fields{"providers": providers}})
+			p.reply(req, fields{"providers": []fields{}})
+		case "server.getConfig":
+			p.reply(req, cfg)
+		case "orchestration.dispatchCommand":
+			cmd := req["payload"].(fields)
+			model := cmd["modelSelection"].(fields)
+			if !refreshed || cmd["threadId"] != "parent" || cmd["manualContinuationOfRunId"] != "run" || model["instanceId"] != "target" || model["model"] != "gemini-pro" {
+				t.Fatal(cmd)
+			}
+			stop()
+			return
+		default:
+			t.Fatal(req)
+		}
+	}
+}
+
+func TestIdleSteeringWithDelegatedSubagent(t *testing.T) {
+	p, _ := start(t, filepath.Join(t.TempDir(), "state"))
+	now := time.Now()
+	accounts := []fields{provider("a", "codex", "gpt", now, 100), provider("b", "codex", "gpt", now, 40)}
+	p.chunk("subscribeServerConfig", fields{"type": "snapshot", "config": serverConfig(accounts, fields{})})
+	p.chunk("scheduledTasks.subscribe", fields{"tasks": []fields{}})
+	sel := fields{"instanceId": "a", "model": "gpt"}
+	threads := []fields{
+		{
+			"id": "a-native", "status": "completed", "providerInstanceId": "a", "modelSelection": sel,
+			"runningSubagentCount":   2,
+			"pendingBackgroundTasks": []fields{{"taskId": "node:delegated-task:1", "kind": "subagent", "childThreadId": "c1"}},
+		},
+		{
+			"id": "b-shell", "status": "completed", "providerInstanceId": "a", "modelSelection": sel,
+			"runningSubagentCount":   0,
+			"pendingBackgroundTasks": []fields{{"taskId": "shell:1", "kind": "shell"}},
+		},
+		{
+			"id": "c-delegated", "status": "completed", "providerInstanceId": "a", "modelSelection": sel,
+			"runningSubagentCount": 1,
+			"pendingBackgroundTasks": []fields{
+				{"taskId": "node:delegated-task:2", "kind": "subagent", "childThreadId": "c2"},
+				{"taskId": "pull-request-watch:99", "kind": "monitor"},
+			},
+		},
+	}
+	p.chunk("orchestration.subscribeShell", fields{"kind": "snapshot", "snapshot": fields{"threads": threads}})
+	for {
+		req := p.read()
+		if req["_tag"] == "Ack" {
+			continue
+		}
+		if req["tag"] != "orchestration.dispatchCommand" {
+			t.Fatal(req)
+		}
+		payload := req["payload"].(fields)
+		if payload["type"] != "thread.model-selection.set" || payload["threadId"] != "c-delegated" || payload["modelSelection"].(fields)["instanceId"] != "b" {
+			t.Fatal(payload)
+		}
+		p.reply(req, fields{})
+		return
+	}
+}

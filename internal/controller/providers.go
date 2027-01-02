@@ -13,6 +13,37 @@ import (
 
 func (s *session) serverNow() time.Time { return s.now().Add(time.Duration(s.offset.Load())) }
 
+func advertisedModels(models []quota.Model) []ModelHealth {
+	var result []ModelHealth
+	for _, m := range models {
+		if m.Slug == "" {
+			continue
+		}
+		model := ModelHealth{ID: m.Slug}
+		for _, d := range m.Capabilities.OptionDescriptors {
+			if d.ID == "" {
+				continue
+			}
+			var values []any
+			switch d.Type {
+			case "select":
+				for _, o := range d.Options {
+					if o.ID != "" {
+						values = append(values, o.ID)
+					}
+				}
+			case "boolean":
+				values = []any{false, true}
+			}
+			if len(values) > 0 {
+				model.Options = append(model.Options, ModelOption{ID: d.ID, Values: values})
+			}
+		}
+		result = append(result, model)
+	}
+	return result
+}
+
 func (s *session) configItem(raw json.RawMessage) error {
 	var event struct {
 		Type            string

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -219,6 +220,77 @@ func provider(id, driver, model string, checked time.Time, used int) fields {
 
 func serverConfig(providers []fields, settings fields) fields {
 	return fields{"environment": fields{"environmentId": "env"}, "serverTime": time.Now(), "providers": providers, "settings": settings}
+}
+
+func TestAdvertisedModels(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  []ModelHealth
+	}{
+		{`[{},{"slug":"plain"}]`, []ModelHealth{{ID: "plain"}}},
+		{`[{"slug":"filtered","capabilities":{"optionDescriptors":[
+			{"type":"boolean"},{"type":"text","id":"custom"},
+			{"type":"select","id":"empty","options":[{}]}
+		]}}]`, []ModelHealth{{ID: "filtered"}}},
+		{`[{"slug":"full","capabilities":{"optionDescriptors":[
+			{"type":"select","id":"effort","options":[{"id":"low"},{},{"id":"high"}]},
+			{"type":"boolean","id":"fast"}
+		]}}]`, []ModelHealth{{ID: "full", Options: []ModelOption{
+			{ID: "effort", Values: []any{"low", "high"}},
+			{ID: "fast", Values: []any{false, true}},
+		}}}},
+	} {
+		var models []quota.Model
+		if err := json.Unmarshal([]byte(tc.input), &models); err != nil {
+			t.Fatal(err)
+		}
+		if got := advertisedModels(models); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestAssessProviderHealth(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name              string
+		providerEnabled   bool
+		setting           *bool
+		excluded, metered bool
+		wantEnabled       bool
+		wantReason        string
+	}{
+		{name: "disabled standby", setting: new(true), wantReason: "excluded"},
+		{name: "host exclusion", providerEnabled: true, excluded: true, wantEnabled: true, wantReason: "excluded"},
+		{name: "metered", providerEnabled: true, metered: true, wantEnabled: true, wantReason: "metered"},
+		{name: "settingsUpdated disables provider", providerEnabled: true, setting: new(false)},
+		{name: "enabled", providerEnabled: true, setting: new(true), wantEnabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := config.Host{}
+			if tc.excluded {
+				host.ExcludeInstances = []string{"a"}
+			}
+			p := quota.Provider{InstanceID: "a", Driver: "codex", Enabled: tc.providerEnabled, Installed: true,
+				Status: "ready", Availability: "available", Models: []quota.Model{{Slug: "gpt"}}}
+			p.Auth.Status, p.Auth.Email = "authenticated", "a@example.org"
+			if tc.metered {
+				p.Auth.Type = "apiKey"
+			}
+			p.UsageLimits = quota.Limits{CheckedAt: now, Windows: []quota.Window{{ID: "weekly"}}}
+			cfg := quota.ServerConfig{Providers: []quota.Provider{p}}
+			cfg.Settings.ProviderInstances = map[string]quota.Instance{"a": {Enabled: tc.setting}}
+			got := Assess(host, quota.Discover(host, cfg, now)).Pools["codex"]
+			want := []AccountHealth{{
+				ID: "a", Reason: tc.wantReason, CheckedAt: now, Metered: tc.metered, Windows: p.UsageLimits.Windows,
+				Enabled: tc.wantEnabled, Installed: true, Status: "ready", Availability: "available",
+				AuthStatus: "authenticated", Models: []ModelHealth{{ID: "gpt"}},
+			}}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("got %+v, want %+v", got, want)
+			}
+		})
+	}
 }
 
 func TestRecoveryAcrossRestart(t *testing.T) {

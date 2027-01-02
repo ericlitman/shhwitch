@@ -13,12 +13,28 @@ import (
 	"github.com/ericlitman/shhwitch/internal/quota"
 )
 
+type ModelOption struct {
+	ID     string `json:"id"`
+	Values []any  `json:"values"`
+}
+
+type ModelHealth struct {
+	ID      string        `json:"id"`
+	Options []ModelOption `json:"options,omitempty"`
+}
+
 type AccountHealth struct {
-	ID        string         `json:"instanceId"`
-	Reason    string         `json:"reason,omitempty"`
-	CheckedAt time.Time      `json:"checkedAt,omitzero"`
-	Metered   bool           `json:"metered,omitempty"`
-	Windows   []quota.Window `json:"windows,omitempty"`
+	ID           string         `json:"instanceId"`
+	Reason       string         `json:"reason,omitempty"`
+	CheckedAt    time.Time      `json:"checkedAt,omitzero"`
+	Metered      bool           `json:"metered,omitempty"`
+	Windows      []quota.Window `json:"windows,omitempty"`
+	Enabled      bool           `json:"enabled"`
+	Installed    bool           `json:"installed,omitempty"`
+	Status       string         `json:"status,omitempty"`
+	Availability string         `json:"availability,omitempty"`
+	AuthStatus   string         `json:"authStatus,omitempty"`
+	Models       []ModelHealth  `json:"models,omitempty"`
 }
 
 type SnapshotHealth struct {
@@ -28,6 +44,7 @@ type SnapshotHealth struct {
 }
 
 type hostHealth struct {
+	EnvironmentID string                     `json:"environmentId,omitempty"`
 	State         string                     `json:"state"`
 	Reason        string                     `json:"reason,omitempty"`
 	LastFrameAt   time.Time                  `json:"lastFrameAt"`
@@ -107,7 +124,8 @@ func Assess(host config.Host, snap quota.Snapshot) SnapshotHealth {
 	for id, a := range snap.Accounts {
 		l := a.UsageLimits
 		reason := a.Reason
-		if reason == "needs_usage_access" || a.Enabled && reason != "excluded" && snap.Settings.ProviderInstances[id].UsageAccess != "allowed" && a.Driver == "antigravity" && len(l.Windows) == 0 {
+		instance := snap.Settings.ProviderInstances[id]
+		if reason == "needs_usage_access" || a.Enabled && reason != "excluded" && instance.UsageAccess != "allowed" && a.Driver == "antigravity" && len(l.Windows) == 0 {
 			missing = append(missing, id)
 		}
 		if reason == "" && !a.Metered {
@@ -122,7 +140,12 @@ func Assess(host config.Host, snap quota.Snapshot) SnapshotHealth {
 		} else if reason != "excluded" && reason != "metered" {
 			degraded = true
 		}
-		pools[a.Driver] = append(pools[a.Driver], AccountHealth{id, reason, l.CheckedAt, a.Metered, l.Windows})
+		pools[a.Driver] = append(pools[a.Driver], AccountHealth{
+			ID: id, Reason: reason, CheckedAt: l.CheckedAt, Metered: a.Metered, Windows: l.Windows,
+			Enabled: a.Enabled && (instance.Enabled == nil || *instance.Enabled), Installed: a.Installed,
+			Status: a.Status, Availability: a.Availability, AuthStatus: a.Auth.Status,
+			Models: advertisedModels(a.Models),
+		})
 	}
 	for _, id := range host.IncludeInstances {
 		if _, ok := snap.Accounts[id]; !ok && !slices.Contains(host.ExcludeInstances, id) {
@@ -140,6 +163,7 @@ func Assess(host config.Host, snap quota.Snapshot) SnapshotHealth {
 func (s *session) report(snap quota.Snapshot) {
 	res := Assess(s.Host, snap)
 	s.change(s.Name, func(h *hostHealth) {
+		h.EnvironmentID = s.environment
 		h.Pools = res.Pools
 		h.MissingAccess = res.MissingAccess
 		h.degraded = res.Degraded
